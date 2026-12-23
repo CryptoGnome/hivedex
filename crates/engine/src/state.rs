@@ -531,6 +531,11 @@ impl NftTypeRecord {
         self.pack.as_ref().map_or(1, |p| p.items)
     }
 
+    /// Limited types in a pack table can only be drawn, never minted directly.
+    pub fn pack_only(&self) -> bool {
+        self.in_pack && self.max_supply.is_some()
+    }
+
     pub fn sold_out(&self) -> bool {
         self.max_supply.is_some_and(|max| self.minted >= max)
     }

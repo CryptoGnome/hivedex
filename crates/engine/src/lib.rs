@@ -1,9 +1,11 @@
 pub mod executor;
 mod nft;
+mod nft_query;
 pub mod state;
 pub mod store;
 
 pub use executor::*;
+pub use nft_query::*;
 pub use state::*;
 
 #[cfg(test)]

@@ -70,6 +70,10 @@ pub const NFT_COLLECTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("
 pub const NFT_TYPES: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("nft_types");
 /// NFTs: `(symbol, id) -> NftRecord JSON`.
 pub const NFTS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("nfts");
+/// Local lookups, not consensus: `(account, role, symbol, id)` for owners, lock buyers and renters, and
+/// `(symbol, is_rent, price, id)` for listings. Expired entries stay until the NFT next changes.
+pub const NFTS_BY_ACCOUNT: TableDefinition<(&str, &str, &str, u64), ()> = TableDefinition::new("nfts_by_account");
+pub const NFTS_BY_PRICE: TableDefinition<(&str, bool, u64, u64), ()> = TableDefinition::new("nfts_by_price");
 
 // ---------------------------------------------------------------------------
 // Non-Consensus Local Indexer Tables (never alter `state_root` / `checkpoint_root`)

@@ -268,3 +268,20 @@ How to give an NFT stats that every node, site and game reads the same way. **It
 - **Who can change stats:** the issuer or a minter, only if the collection was created with `mutable_props`. Never the owner, and never while a buyer's lock is active.
 - **To change one stat**, send the whole object again: `nft.set_props` replaces `props`. About a dozen full-size `props` fit in one op.
 - This section is not a consensus rule, so it can be extended without a network upgrade.
+
+### 5.11 API
+
+Read-only and not part of consensus. Every answer has `ok`; lists also have `synced_block` and `next_cursor` (`null` on the last page), which goes back in as `cursor`. A filtered page can be shorter than `limit`, or empty, and still have more after it.
+
+| Endpoint | Returns |
+| --- | --- |
+| `GET /v1/nft/collections` | `collections` by symbol, with `floor_hive` (cheapest open sale, or `null`). `limit <= 50` |
+| `GET /v1/nft/collections/{symbol}` | One `collection` |
+| `GET /v1/nft/collections/{symbol}/types` | `types`, with `minted`, `max_supply`, `pack_only` and any `pack` table (the odds). `limit <= 200` |
+| `GET /v1/nft/collections/{symbol}/items` | `items` by id. Filters: `type`, `rarity`, `listed=sale` or `listed=rent` (cheapest first). `limit <= 200` |
+| `GET /v1/nft/collections/{symbol}/items/{id}` | One `item` and `synced_block` |
+| `GET /v1/nft/accounts/{account}` | `items` for `role=owner` (default), `renter` or `buyer` (locks still to be paid). Optional `symbol`. `limit <= 200` |
+
+- An item includes its type's `name`, `image`, `rarity` and `metadata_uri`, its `props`, and `attributes`: its stats (§5.10) as `[{"trait_type", "value"}]`, or `null` if `props` is plain text.
+- `listing`, `lock` and `rental` appear only while they would still count in the next block. A `lock` holds every amount the buyer must send (§5.4); the seller is `owner`.
+- `GET /v1/events?to=<account>` also finds `nft.locked`, `nft.sold` and `nft.rented` events where the account was the seller. `GET /v1/status` reports `nft_activation_block`.

@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::executor::{hash_framed, read_reservation_w, read_token_w, EngineError};
+use crate::nft_query::NftRole;
 use crate::state::*;
 use crate::store::*;
 
@@ -39,7 +40,7 @@ fn storage(e: serde_json::Error) -> EngineError {
     EngineError::Storage(e.to_string())
 }
 
-fn decode<T: DeserializeOwned>(raw: Option<redb::AccessGuard<'_, &'static [u8]>>) -> Result<Option<T>, EngineError> {
+pub(crate) fn decode<T: DeserializeOwned>(raw: Option<redb::AccessGuard<'_, &'static [u8]>>) -> Result<Option<T>, EngineError> {
     raw.map(|v| serde_json::from_slice(v.value()).map_err(storage)).transpose()
 }
 
@@ -232,7 +233,7 @@ pub(crate) fn execute(
                     None => col.last_id.checked_add(1).ok_or(ProtocolError::Overflow)?,
                 };
                 let mut ty = m.take_type(w, symbol.as_str(), item.type_id)?;
-                if ty.in_pack && ty.max_supply.is_some() {
+                if ty.pack_only() {
                     return Err(rejected("limited type in a pack table comes only from packs"));
                 }
                 if ty.sold_out() {
@@ -607,7 +608,19 @@ pub(crate) fn read_record_sum(
     }
 }
 
-/// Write an op's changes, and update the running total with them.
+fn connected_accounts(nft: &NftRecord) -> impl Iterator<Item = (&str, NftRole)> {
+    let buyer = nft.lock.as_ref().map(|l| (l.buyer.as_str(), NftRole::Buyer));
+    let renter = nft.rental.as_ref().map(|r| (r.renter.as_str(), NftRole::Renter));
+    std::iter::once((nft.owner.as_str(), NftRole::Owner)).chain(buyer).chain(renter)
+}
+
+/// `(is_rent, price)`. Prices are at most `MAX_NFT_PRICE_RAW`, so they fit in `u64`.
+fn listing_key(nft: &NftRecord) -> Result<Option<(bool, u64)>, EngineError> {
+    let Some(l) = &nft.listing else { return Ok(None) };
+    Ok(Some((l.rent_blocks.is_some(), u64::try_from(l.price_hive).map_err(|_| ProtocolError::Overflow)?)))
+}
+
+/// Write an op's changes, and update the running total and local lookups with them.
 pub(crate) fn apply(w: &WriteTransaction, m: &NftMutations) -> Result<(), EngineError> {
     let symbol = m.symbol.as_str();
     if let Some(col) = &m.collection {
@@ -629,6 +642,8 @@ pub(crate) fn apply(w: &WriteTransaction, m: &NftMutations) -> Result<(), Engine
         sum.add("nft_types", symbol, *id, &record);
     }
     let mut nfts = w.open_table(NFTS)?;
+    let mut by_account = w.open_table(NFTS_BY_ACCOUNT)?;
+    let mut by_price = w.open_table(NFTS_BY_PRICE)?;
     for (id, nft) in &m.nfts {
         let record = nft.as_ref().map(serde_json::to_vec).transpose().map_err(storage)?;
         let old = match &record {
@@ -637,6 +652,21 @@ pub(crate) fn apply(w: &WriteTransaction, m: &NftMutations) -> Result<(), Engine
         };
         if let Some(old) = old {
             sum.remove("nfts", symbol, *id, old.value());
+            let old: NftRecord = serde_json::from_slice(old.value()).map_err(storage)?;
+            for (account, role) in connected_accounts(&old) {
+                by_account.remove((account, role.as_str(), symbol, *id))?;
+            }
+            if let Some((is_rent, price)) = listing_key(&old)? {
+                by_price.remove((symbol, is_rent, price, *id))?;
+            }
+        }
+        if let Some(nft) = nft {
+            for (account, role) in connected_accounts(nft) {
+                by_account.insert((account, role.as_str(), symbol, *id), ())?;
+            }
+            if let Some((is_rent, price)) = listing_key(nft)? {
+                by_price.insert((symbol, is_rent, price, *id), ())?;
+            }
         }
         if let Some(record) = &record {
             sum.add("nfts", symbol, *id, record);

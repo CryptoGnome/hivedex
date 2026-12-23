@@ -259,7 +259,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    fn begin_read(&self) -> Result<redb::ReadTransaction, EngineError> {
+    pub(crate) fn begin_read(&self) -> Result<redb::ReadTransaction, EngineError> {
         let guard = self
             .db
             .read()
@@ -1519,25 +1519,7 @@ impl Engine {
                 }
             }
             if let Some(recipient) = to {
-                let single_match = rec
-                    .details
-                    .get("to")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(recipient));
-                let batch_match = !single_match
-                    && rec
-                        .details
-                        .get("recipients")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|arr| {
-                            arr.iter().any(|item| {
-                                item.as_array()
-                                    .and_then(|pair| pair.first())
-                                    .and_then(|v| v.as_str())
-                                    .is_some_and(|s| s.eq_ignore_ascii_case(recipient))
-                            })
-                        });
-                if !single_match && !batch_match {
+                if !event_recipients(rec).contains(&recipient.to_ascii_lowercase()) {
                     return false;
                 }
             }
@@ -2727,6 +2709,8 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let _ = w.open_table(NFT_COLLECTIONS)?;
         let _ = w.open_table(NFT_TYPES)?;
         let _ = w.open_table(NFTS)?;
+        let _ = w.open_table(NFTS_BY_ACCOUNT)?;
+        let _ = w.open_table(NFTS_BY_PRICE)?;
         let _ = w.open_table(PRUNE_QUEUE)?;
         let _ = w.open_table(PRUNE_DUE)?;
         let _ = w.open_table(NODES)?;
@@ -6142,6 +6126,10 @@ pub fn challenge_response_hash(
 // Read Helpers
 // ---------------------------------------------------------------------------
 
+pub(crate) fn read_synced_block(r: &redb::ReadTransaction) -> Result<u64, EngineError> {
+    read_u64_meta(&r.open_table(META)?, "synced_block")
+}
+
 fn read_u64_meta(t: &impl ReadableTable<&'static str, &'static [u8]>, key: &str) -> Result<u64, EngineError> {
     let v = t
         .get(key)?
@@ -6784,8 +6772,13 @@ fn event_token_symbol(details: &serde_json::Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn event_recipients(details: &serde_json::Value) -> Vec<String> {
+fn event_recipients(rec: &EventRecord) -> Vec<String> {
+    let details = &rec.details;
     let mut out = Vec::new();
+    // The buyer is the actor of these, so this is how a seller finds their own sales.
+    if matches!(rec.kind.as_str(), "nft.locked" | "nft.sold" | "nft.rented") {
+        out.extend(details.get("seller").and_then(|v| v.as_str()).map(str::to_string));
+    }
     if let Some(to) = details.get("to").and_then(|v| v.as_str()) {
         let low = to.trim().to_ascii_lowercase();
         if !low.is_empty() {
@@ -6849,7 +6842,7 @@ impl<'txn> EventIndexWriters<'txn> {
         if !kind.is_empty() {
             self.by_kind.insert((kind.as_str(), ev_id), ())?;
         }
-        for recipient in event_recipients(&rec.details) {
+        for recipient in event_recipients(rec) {
             self.by_recipient.insert((recipient.as_str(), ev_id), ())?;
         }
         if let Some(tok) = event_token_symbol(&rec.details) {
@@ -6879,7 +6872,7 @@ impl<'txn> EventIndexWriters<'txn> {
         if !kind.is_empty() {
             self.by_kind.remove((kind.as_str(), ev_id))?;
         }
-        for recipient in event_recipients(&rec.details) {
+        for recipient in event_recipients(rec) {
             self.by_recipient.remove((recipient.as_str(), ev_id))?;
         }
         if let Some(tok) = event_token_symbol(&rec.details) {

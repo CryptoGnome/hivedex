@@ -1,3 +1,5 @@
+mod nft;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -14,7 +16,7 @@ use axum::{Extension, Json, Router};
 use hivedex_engine::{CandleInterval, Engine, EngineError, IntentStatus, OrderStatus};
 use hivedex_protocol::{
     AccountName, BATCH_TOKEN_OPS_ACTIVATION_BLOCK, CHECKPOINT_INTERVAL, CLAIM_FEE_ACCOUNT,
-    STAKED_ORDER_LIMITS_ACTIVATION_BLOCK, SYMBOL_RESERVE_HIVE_RAW, TOKEN_CREATE_FEE_ACCOUNT,
+    NFT_ACTIVATION_BLOCK, STAKED_ORDER_LIMITS_ACTIVATION_BLOCK, SYMBOL_RESERVE_HIVE_RAW, TOKEN_CREATE_FEE_ACCOUNT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -491,6 +493,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/leaderboard/usage", get(usage_leaderboard))
         .route("/v1/txs", get(list_txs))
         .route("/v1/tx/{tx_id}", get(get_tx))
+        .merge(nft::routes())
         .layer(ConcurrencyLimitLayer::new(64))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -831,6 +834,7 @@ async fn status(State(st): State<AppState>) -> Response {
                 "node_version": env!("CARGO_PKG_VERSION"),
                 "batch_token_ops_block": BATCH_TOKEN_OPS_ACTIVATION_BLOCK,
                 "staked_order_limits_block": STAKED_ORDER_LIMITS_ACTIVATION_BLOCK,
+                "nft_activation_block": NFT_ACTIVATION_BLOCK,
                 "genesis_block": s.genesis_block,
                 "synced_block": s.synced_block,
                 "chain_lib": lib,
