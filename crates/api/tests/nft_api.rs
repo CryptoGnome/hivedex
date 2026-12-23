@@ -154,9 +154,10 @@ async fn collections_types_and_odds() {
     let c = n.get("/v1/nft/collections/knight").await["collection"].clone();
     assert_eq!((&c["issuer"], &c["used"], &c["royalty_bps"]), (&json!("maker"), &json!(10), &json!(500)));
     assert_eq!(c["floor_hive"], Value::Null);
+    n.list("alice", &[3], 1_000, 100, Some(28_800)); // a rental is not a floor price
+    assert_eq!(n.get("/v1/nft/collections/KNIGHT").await["collection"]["floor_hive"], Value::Null);
     n.list("alice", &[1], 9_000, 100, None);
     n.list("alice", &[2], 5_000, 60, None);
-    n.list("alice", &[3], 1_000, 100, Some(28_800)); // a rental is not a floor price
     assert_eq!(n.get("/v1/nft/collections/KNIGHT").await["collection"]["floor_hive"], json!("5000"));
     for _ in 0..60 {
         n.send(vec![]);
@@ -266,6 +267,11 @@ async fn renters_and_expired_locks() {
     assert_eq!((ids(&v), &v["items"][0]["rental"]), (vec![3], &json!({"renter": "bob", "until_block": start + 28_800})));
     assert!(n.ids("/v1/nft/accounts/bob").await.is_empty(), "a renter is not the owner");
     assert_eq!(n.ids("/v1/nft/accounts/alice").await.len(), 10);
+    while n.next < start + 28_800 {
+        n.send(vec![]);
+    }
+    assert!(n.ids("/v1/nft/accounts/bob?role=renter").await.is_empty(), "a rental ends on its own");
+    assert_eq!(n.get(&format!("{ITEMS}/3")).await["item"]["rental"], Value::Null);
 }
 
 #[tokio::test]

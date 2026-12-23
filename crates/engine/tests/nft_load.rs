@@ -113,6 +113,17 @@ fn ten_full_collections() {
     open_ms.sort();
     println!("block opening 200 packs (2,000 items): median {} ms, slowest {} ms", open_ms[open_ms.len() / 2], open_ms[open_ms.len() - 1]);
 
+    // Pages a site would ask for, including the worst: a filter that matches nothing.
+    let rare = NftFilter { rarity: Some("Mythic".into()), ..Default::default() };
+    let page = |name: &str, f: &dyn Fn() -> usize| {
+        let t = Instant::now();
+        let n = f();
+        println!("page of {n} {name}: {} us", t.elapsed().as_micros());
+    };
+    page("items", &|| e.list_nfts("LOAD1", &NftFilter::default(), (0, 50_000), 200).unwrap().unwrap().items.len());
+    page("items, nothing matches", &|| e.list_nfts("LOAD1", &rare, (0, 0), 200).unwrap().unwrap().items.len());
+    page("items of one account", &|| e.list_account_nfts("player0000000500", NftRole::Owner, None, None, 200).unwrap().items.len());
+
     mint_ms.sort();
     plain.sort();
     println!("1,000,000 NFTs with full props, 100,000 types");
