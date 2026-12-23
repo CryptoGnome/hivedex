@@ -13,6 +13,8 @@ use crate::nft;
 use crate::state::*;
 use crate::store::*;
 
+/// redb's own default is 1 GiB, more than the 512 MB `docker-compose.yml` gives a node.
+const DB_CACHE_BYTES: usize = 128 << 20;
 const MAX_EVENT_SCAN: usize = 10_000;
 const EVENT_INDEX_VERSION: u64 = 1;
 const MAX_HISTORY_SCAN: usize = 2_000;
@@ -300,7 +302,7 @@ impl Engine {
                     .map_err(|e| EngineError::Storage(e.to_string()))?;
             }
         }
-        let db = Database::create(path)?;
+        let db = Database::builder().set_cache_size(DB_CACHE_BYTES).create(path)?;
         let persisted_genesis = init_or_verify_tables(&db, genesis_block)?;
         let history_retention_blocks = if config.history_days == 0 {
             None
