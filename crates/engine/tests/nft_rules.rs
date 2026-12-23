@@ -296,6 +296,7 @@ fn nothing_nft_has_any_effect_before_activation() {
     let mut memos = full("bob", 1);
     memos.extend([claim("bob", 1, 10_000), rent("bob", 1, 10_000, 28_800)]);
     s.no_tx(memos);
+    assert!(s.e.get_tx_results(&format!("tx{}", s.next - 1)).unwrap().unwrap_or_default().is_empty(), "must be ignored, not refused");
     assert!(s.e.list_events_filtered(None, None, Some("fill.unmatched"), None, 5).unwrap().is_empty());
 }
 
@@ -931,10 +932,10 @@ fn a_rental_never_moves_ownership_and_ends_by_itself() {
         }
     }
     s.ok("game", props(1, "xp=10"));
-    s.skip(start + DAY - s.next - 1);
-    s.no("alice", transfer(&[1], "carol"));
+    s.skip(start + DAY - s.next - 2);
     s.no("bob", transfer(&[1], "carol"));
-    s.ok("alice", transfer(&[1], "carol"));
+    s.no("alice", transfer(&[1], "carol"));
+    s.ok("alice", transfer(&[1], "carol")); // block_num == until_block
 }
 
 #[test]
@@ -1026,8 +1027,13 @@ fn a_pack_can_always_be_opened() {
     s.no("maker", mint1("alice", 1));
     s.ok("maker", close());
     s.ok("maker", issuer("null"));
+    let opened_in = s.next;
     s.ok("alice", open(&packs));
-    let total: usize = opened(&s, s.next - 1).iter().map(|(_, i)| i.len()).sum();
+    // The contents exist, belong to the opener and follow the packs' ids.
+    s.ok("alice", transfer(&(11..=60).collect::<Vec<_>>(), "bob"));
+    s.ok("alice", transfer(&(61..=110).collect::<Vec<_>>(), "bob"));
+    s.no("alice", transfer(&[111], "bob"));
+    let total: usize = opened(&s, opened_in).iter().map(|(_, i)| i.len()).sum();
     assert_eq!(total, 100);
 }
 
@@ -1082,10 +1088,15 @@ fn bad_pack_tables_are_refused() {
         s.no("maker", set_pack(3, items, table));
     }
     s.no("maker", set_pack(5, 1, json!([[1, 1]]))); // copies already exist
+    for who in ["game", "alice"] {
+        s.no(who, set_pack(3, 1, json!([[1, 1]])));
+    }
     s.ok("maker", set_pack(3, 1, json!([[1, 1], [5, 1]])));
     s.no("maker", set_pack(3, 2, json!([[1, 1]]))); // odds are fixed
     s.no("maker", set_pack(4, 1, json!([[1, 1], [3, 1]]))); // no packs in packs
     s.no("maker", set_pack(1, 1, json!([[5, 1]]))); // already inside a pack
+    s.ok("maker", close());
+    s.no("maker", set_pack(4, 1, json!([[1, 1]])));
 }
 
 #[test]
