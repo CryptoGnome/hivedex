@@ -2,6 +2,22 @@
 // crates/protocol/tests/sdk_ts_golden.json (by emit-golden.mjs) and fed through the Rust
 // parser in crates/protocol/tests/sdk_ts_golden.rs, so SDK and protocol cannot drift apart.
 import {
+  buildNftAddTypes,
+  buildNftBurn,
+  buildNftCloseMint,
+  buildNftList,
+  buildNftLock,
+  buildNftMint,
+  buildNftOpen,
+  buildNftPayment,
+  buildNftReserveAndCreate,
+  buildNftSetMeta,
+  buildNftSetMinters,
+  buildNftSetPack,
+  buildNftSetProps,
+  buildNftTransfer,
+  buildNftTransferIssuer,
+  buildNftUnlist,
   buildOrderCancel,
   buildOrderClaim,
   buildOrderCreate,
@@ -23,6 +39,15 @@ import {
   buildTokenUnstake,
 } from '../dist/index.js';
 
+export const NFT_IMAGE = 'ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy';
+/** The parts of an API item that a payment needs. */
+export const LOCKED_NFT = {
+  symbol: 'KNIGHT',
+  id: 7,
+  owner: 'alice',
+  lock: { buyer: 'bob', expires_block: 200000060, seller_amount: '9400', royalty: '500', royalty_to: 'maker', fee: '100' },
+};
+
 export const GOLDEN_PATH = new URL('../../crates/protocol/tests/sdk_ts_golden.json', import.meta.url);
 
 export function goldenOps() {
@@ -42,7 +67,45 @@ export function goldenOps() {
       metadata_uri: 'ipfs://QmPizzaMetaJson',
     },
   });
+  const [nftReserve, nftCreate] = buildNftReserveAndCreate({
+    issuer: 'maker',
+    symbol: 'knight',
+    capacity: 10001,
+    royaltyBps: 500,
+    mutableProps: true,
+    metadata: { name: 'Knights', icon_url: NFT_IMAGE },
+    minters: ['knight.game'],
+  });
+  const [nftFill, nftFee, nftRoyalty] = buildNftPayment({ buyer: 'bob', item: LOCKED_NFT });
+  const nft = { symbol: 'KNIGHT' };
   return {
+    nft_reserve: nftReserve,
+    nft_create: nftCreate,
+    nft_add_types: buildNftAddTypes({ issuer: 'maker', ...nft, types: [
+      { name: 'Sword', image: NFT_IMAGE, rarity: 'Common' },
+      { name: 'Blade', image: NFT_IMAGE, metadata_uri: NFT_IMAGE, max_supply: 100 },
+    ] }),
+    nft_set_pack: buildNftSetPack({ issuer: 'maker', ...nft, type: 3, items: 5, table: [[1, 90], [2, 10]] }),
+    nft_mint: buildNftMint({ sender: 'knight.game', ...nft, items: [
+      { to: 'alice', type: 1, stats: { level: 12, class: 'Mage' } },
+      { to: 'bob', type: 1, id: 5001 },
+    ] }),
+    nft_set_props: buildNftSetProps({ sender: 'knight.game', ...nft, items: [{ id: 1, stats: { level: 13 } }, { id: 2, props: 'a note' }] }),
+    nft_set_minters: buildNftSetMinters({ issuer: 'maker', ...nft, minters: ['knight.game'] }),
+    nft_set_meta: buildNftSetMeta({ issuer: 'maker', ...nft, metadata: { name: 'Knights 2' } }),
+    nft_close_mint: buildNftCloseMint({ issuer: 'maker', ...nft }),
+    nft_transfer_issuer: buildNftTransferIssuer({ issuer: 'maker', ...nft, newIssuer: 'studio' }),
+    nft_transfer: buildNftTransfer({ sender: 'alice', ...nft, ids: [1, 2], to: 'bob', memo: 'gift' }),
+    nft_burn: buildNftBurn({ sender: 'alice', ...nft, ids: [1] }),
+    nft_list: buildNftList({ seller: 'alice', ...nft, ids: [7], priceRaw: '10000', expiryBlock: 200001000 }),
+    nft_list_rent: buildNftList({ seller: 'alice', ...nft, ids: [7], priceRaw: '10000', expiryBlock: 200001000, rentBlocks: 28800 }),
+    nft_unlist: buildNftUnlist({ seller: 'alice', ...nft, ids: [7] }),
+    nft_open: buildNftOpen({ sender: 'alice', ...nft, ids: [9, 10] }),
+    nft_lock: buildNftLock({ buyer: 'bob', ...nft, id: 7, priceRaw: '10000' }),
+    nft_lock_rent: buildNftLock({ buyer: 'bob', ...nft, id: 7, priceRaw: '10000', rentBlocks: 28800 }),
+    nft_fill: nftFill,
+    nft_fee: nftFee,
+    nft_royalty: nftRoyalty,
     token_reserve: tokenReserve,
     token_create: tokenCreate,
     token_issue: buildTokenIssue({ issuer: 'alice', symbol: 'PIZZA', to: 'bob', amountRaw: '1000', memo: 'welcome' }),

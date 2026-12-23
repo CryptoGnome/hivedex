@@ -5,6 +5,8 @@
 use hivedex_protocol::*;
 use serde_json::Value;
 
+const NFT_IMAGE: &str = "ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
+
 fn golden() -> serde_json::Map<String, Value> {
     serde_json::from_str::<Value>(include_str!("sdk_ts_golden.json"))
         .expect("valid golden json")
@@ -102,6 +104,21 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
     assert_eq!((from.as_str(), to.as_str(), raw), ("bob", "alice", 25_000));
     assert_eq!(action, L1MemoAction::FillClaim { claim_id: 7 });
     checked += 1;
+
+    let nft_transfers = [
+        ("nft_reserve", "maker", TOKEN_CREATE_FEE_ACCOUNT, 2 * SYMBOL_RESERVE_HIVE_RAW, L1MemoAction::ReserveSymbol { symbol: sym("KNIGHT") }),
+        ("nft_lock", "bob", CLAIM_FEE_ACCOUNT, required_claim_burn(10_000).unwrap(),
+            L1MemoAction::NftLock { symbol: sym("KNIGHT"), id: 7, price: 10_000, rent_blocks: None }),
+        ("nft_lock_rent", "bob", CLAIM_FEE_ACCOUNT, required_claim_burn(10_000).unwrap(),
+            L1MemoAction::NftLock { symbol: sym("KNIGHT"), id: 7, price: 10_000, rent_blocks: Some(28_800) }),
+        ("nft_fill", "bob", "alice", 9_400, L1MemoAction::NftPay { part: NftPayPart::Seller, symbol: sym("KNIGHT"), id: 7 }),
+        ("nft_fee", "bob", CLAIM_FEE_ACCOUNT, 100, L1MemoAction::NftPay { part: NftPayPart::Fee, symbol: sym("KNIGHT"), id: 7 }),
+        ("nft_royalty", "bob", "maker", 500, L1MemoAction::NftPay { part: NftPayPart::Royalty, symbol: sym("KNIGHT"), id: 7 }),
+    ];
+    for (name, from, to, raw, action) in nft_transfers {
+        assert_eq!(transfer(&ops, name), (from.into(), to.into(), raw, action), "{name}");
+        checked += 1;
+    }
 
     // --- custom_json (all Active authority) --------------------------------------------------
     let cases: Vec<(&str, &str, ProtocolOp)> = vec![
@@ -235,6 +252,78 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
             },
         ),
         ("order_cancel", "alice", ProtocolOp::OrderCancel { order_id: 1 }),
+        (
+            "nft_create",
+            "maker",
+            ProtocolOp::NftCreateCollection {
+                symbol: sym("KNIGHT"),
+                capacity: 10_001,
+                royalty_bps: 500,
+                mutable_props: true,
+                metadata: TokenMetadata { name: "Knights".into(), icon_url: NFT_IMAGE.into(), ..Default::default() },
+                minters: vec![acct("knight.game")],
+            },
+        ),
+        (
+            "nft_add_types",
+            "maker",
+            ProtocolOp::NftAddTypes {
+                symbol: sym("KNIGHT"),
+                types: vec![
+                    NftTypeDef { name: "Sword".into(), image: NFT_IMAGE.into(), rarity: "Common".into(), metadata_uri: "".into(), max_supply: None },
+                    NftTypeDef { name: "Blade".into(), image: NFT_IMAGE.into(), rarity: "".into(), metadata_uri: NFT_IMAGE.into(), max_supply: Some(100) },
+                ],
+            },
+        ),
+        ("nft_set_pack", "maker", ProtocolOp::NftSetPack { symbol: sym("KNIGHT"), type_id: 3, items: 5, table: vec![(1, 90), (2, 10)] }),
+        (
+            "nft_mint",
+            "knight.game",
+            ProtocolOp::NftMint {
+                symbol: sym("KNIGHT"),
+                items: vec![
+                    NftMintItem { to: acct("alice"), type_id: 1, id: None, props: r#"{"level":12,"class":"Mage"}"#.into() },
+                    NftMintItem { to: acct("bob"), type_id: 1, id: Some(5_001), props: "".into() },
+                ],
+            },
+        ),
+        (
+            "nft_set_props",
+            "knight.game",
+            ProtocolOp::NftSetProps {
+                symbol: sym("KNIGHT"),
+                items: vec![
+                    NftPropsItem { id: 1, props: r#"{"level":13}"#.into() },
+                    NftPropsItem { id: 2, props: "a note".into() },
+                ],
+            },
+        ),
+        ("nft_set_minters", "maker", ProtocolOp::NftSetMinters { symbol: sym("KNIGHT"), minters: vec![acct("knight.game")] }),
+        (
+            "nft_set_meta",
+            "maker",
+            ProtocolOp::NftSetMeta { symbol: sym("KNIGHT"), metadata: TokenMetadata { name: "Knights 2".into(), ..Default::default() } },
+        ),
+        ("nft_close_mint", "maker", ProtocolOp::NftCloseMint { symbol: sym("KNIGHT") }),
+        ("nft_transfer_issuer", "maker", ProtocolOp::NftTransferIssuer { symbol: sym("KNIGHT"), new_issuer: acct("studio") }),
+        (
+            "nft_transfer",
+            "alice",
+            ProtocolOp::NftTransfer { symbol: sym("KNIGHT"), ids: vec![1, 2], to: acct("bob"), memo: Some("gift".into()) },
+        ),
+        ("nft_burn", "alice", ProtocolOp::NftBurn { symbol: sym("KNIGHT"), ids: vec![1], memo: None }),
+        (
+            "nft_list",
+            "alice",
+            ProtocolOp::NftList { symbol: sym("KNIGHT"), ids: vec![7], price_hive: 10_000, expiry_block: 200_001_000, rent_blocks: None },
+        ),
+        (
+            "nft_list_rent",
+            "alice",
+            ProtocolOp::NftList { symbol: sym("KNIGHT"), ids: vec![7], price_hive: 10_000, expiry_block: 200_001_000, rent_blocks: Some(28_800) },
+        ),
+        ("nft_unlist", "alice", ProtocolOp::NftUnlist { symbol: sym("KNIGHT"), ids: vec![7] }),
+        ("nft_open", "alice", ProtocolOp::NftOpen { symbol: sym("KNIGHT"), ids: vec![9, 10] }),
     ];
     for (name, sender, expected) in cases {
         assert_eq!(ops[name][1]["required_posting_auths"], Value::Array(vec![]), "{name}");

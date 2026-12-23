@@ -126,6 +126,7 @@ export interface NodeStatus {
   node_version?: string;
   batch_token_ops_block?: number;
   staked_order_limits_block?: number;
+  nft_activation_block?: number;
   genesis_block: number;
   synced_block: number;
   chain_lib: number;
@@ -171,3 +172,115 @@ export type HiveTransferTuple = [
 ];
 
 export type HiveOpTuple = HiveCustomJsonTuple | HiveTransferTuple;
+
+// ---- NFTs (SPEC.md section 5) ----
+
+export const HIVEDEX_NFT_CAPACITY_PER_RESERVE = 10_000; // NFTs each 50.000 HIVE reservation pays for
+export const HIVEDEX_MAX_NFT_CAPACITY = 100_000;
+export const HIVEDEX_MAX_NFT_ROYALTY_BPS = 1_000; // 10%
+export const HIVEDEX_NFT_SALE_FEE_BPS = 100; // 1%, part of the price
+export const HIVEDEX_MAX_NFT_MINTERS = 10;
+export const HIVEDEX_MAX_NFT_TYPES_PER_OP = 20;
+export const HIVEDEX_MAX_NFT_MINTS_PER_OP = 100;
+export const HIVEDEX_MAX_NFTS_PER_OP = 50; // set_props, transfer, burn, list, unlist
+export const HIVEDEX_MAX_NFT_PACKS_PER_OP = 10;
+export const HIVEDEX_MAX_NFT_PACK_ITEMS = 10;
+export const HIVEDEX_MAX_NFT_PACK_TABLE = 100;
+export const HIVEDEX_MAX_NFT_PACK_WEIGHT = 1_000_000;
+export const HIVEDEX_MAX_CHOSEN_NFT_ID = 2 ** 52;
+export const HIVEDEX_MAX_NFT_PRICE_RAW = '1000000000000'; // 1,000,000,000.000 HIVE
+export const HIVEDEX_MIN_NFT_RENT_BLOCKS = 28_800; // 1 day
+export const HIVEDEX_MAX_NFT_RENT_BLOCKS = 2_592_000; // 90 days
+export const HIVEDEX_MAX_NFT_PROPS_BYTES = 512;
+export const HIVEDEX_MAX_NFT_RARITY_BYTES = 32;
+export const HIVEDEX_MAX_NFT_STAT_NAME_BYTES = 32;
+export const HIVEDEX_MAX_IPFS_URI_BYTES = 128;
+
+/** Collection metadata: only `name` is required, and the logo and metadata must be on IPFS. */
+export type NftCollectionMetadata = Pick<TokenMetadata, 'name'> & Partial<TokenMetadata>;
+
+export interface NftTypeInput {
+  name: string;
+  /** `ipfs://` address. */
+  image: string;
+  rarity?: string;
+  metadata_uri?: string;
+  /** Copies that can ever be minted. Unlimited when absent. */
+  max_supply?: number;
+}
+
+/** Stats in the optional standard (SPEC.md section 5.10): one flat set of names and values. */
+export type NftStats = Record<string, string | number | boolean>;
+
+/** Give `stats` (the standard) or `props` (any text), not both. */
+export type NftPropsInput = { stats: NftStats; props?: never } | { props: string; stats?: never };
+
+export type NftMintInput = { to: string; type: number; id?: number } & (NftPropsInput | { stats?: never; props?: never });
+
+export interface NftCollection {
+  symbol: string;
+  issuer: string;
+  metadata: TokenMetadata;
+  capacity: number;
+  royalty_bps: number;
+  mutable_props: boolean;
+  minters: string[];
+  mint_closed: boolean;
+  used: number;
+  last_id: number;
+  last_type: number;
+  created_block: number;
+  last_meta_block: number;
+  /** Cheapest NFT for sale now, in raw HIVE. */
+  floor_hive: string | null;
+}
+
+export interface NftType {
+  type: number;
+  name: string;
+  image: string;
+  rarity: string;
+  metadata_uri: string;
+  max_supply: number | null;
+  minted: number;
+  in_pack: boolean;
+  /** Can only be drawn from packs. */
+  pack_only: boolean;
+  /** `items` draws from `table`, a list of `[type, weight]`. */
+  pack?: { items: number; table: [number, number][] };
+}
+
+export interface NftLock {
+  buyer: string;
+  expires_block: number;
+  seller_amount: string;
+  royalty: string;
+  royalty_to: string | null;
+  fee: string;
+}
+
+export interface NftItem {
+  symbol: string;
+  id: number;
+  owner: string;
+  type: number;
+  name: string;
+  image: string;
+  rarity: string;
+  metadata_uri: string;
+  is_pack: boolean;
+  props: string;
+  /** Stats from `props`, or null if it is plain text. */
+  attributes: { trait_type: string; value: string | number | boolean }[] | null;
+  minted_block: number;
+  /** For rent if `rent_blocks` is set, otherwise for sale. */
+  listing: { price_hive: string; expiry_block: number; rent_blocks?: number } | null;
+  lock: NftLock | null;
+  rental: { renter: string; until_block: number } | null;
+}
+
+export interface NftPageInfo {
+  synced_block: number;
+  /** Pass back as `cursor`; null on the last page. */
+  next_cursor: string | null;
+}

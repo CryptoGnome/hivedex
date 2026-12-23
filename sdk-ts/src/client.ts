@@ -1,6 +1,10 @@
 import {
   AccountBalances,
   ClaimRecord,
+  NftCollection,
+  NftItem,
+  NftPageInfo,
+  NftType,
   NodeStatus,
   OrderRecord,
   StakerSummary,
@@ -120,6 +124,50 @@ export class HiveDexClient {
     if (params?.limit !== undefined) qs.set('limit', String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.getJson<{ orders: OrderRecord[]; active_claims: ClaimRecord[] }>(`/v1/orders${suffix}`, true);
+  }
+
+  private async getNft<T>(path: string, params: Record<string, string | number | undefined> = {}): Promise<T> {
+    const qs = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined) qs.set(key, String(value));
+    }
+    return this.getJson<T>(`/v1/nft/${path}${qs.size > 0 ? `?${qs.toString()}` : ''}`, true);
+  }
+
+  async getNftCollections(params?: { limit?: number; cursor?: string }): Promise<NftPageInfo & { collections: NftCollection[] }> {
+    return this.getNft('collections', params);
+  }
+
+  async getNftCollection(symbol: string): Promise<NftCollection> {
+    const res = await this.getNft<{ collection: NftCollection }>(`collections/${encodeURIComponent(symbol.toUpperCase())}`);
+    return res.collection;
+  }
+
+  async getNftTypes(symbol: string, params?: { limit?: number; cursor?: string }): Promise<NftPageInfo & { types: NftType[] }> {
+    return this.getNft(`collections/${encodeURIComponent(symbol.toUpperCase())}/types`, params);
+  }
+
+  /** NFTs of a collection by id, or cheapest first with `listed`. A filtered page can be short and still have a `next_cursor`. */
+  async getNftItems(
+    symbol: string,
+    params?: { type?: number; rarity?: string; listed?: 'sale' | 'rent'; limit?: number; cursor?: string },
+  ): Promise<NftPageInfo & { items: NftItem[] }> {
+    return this.getNft(`collections/${encodeURIComponent(symbol.toUpperCase())}/items`, params);
+  }
+
+  async getNftItem(symbol: string, id: number): Promise<{ synced_block: number; item: NftItem }> {
+    return this.getNft(`collections/${encodeURIComponent(symbol.toUpperCase())}/items/${id}`);
+  }
+
+  /** NFTs an account owns (default), rents, or has locked and still has to pay for. */
+  async getAccountNfts(
+    account: string,
+    params?: { role?: 'owner' | 'buyer' | 'renter'; symbol?: string; limit?: number; cursor?: string },
+  ): Promise<NftPageInfo & { items: NftItem[] }> {
+    return this.getNft(`accounts/${encodeURIComponent(account.trim().toLowerCase())}`, {
+      ...params,
+      symbol: params?.symbol?.toUpperCase(),
+    });
   }
 
   /**

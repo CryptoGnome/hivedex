@@ -3,25 +3,50 @@ import {
   HIVEDEX_CLAIM_BURN_BPS,
   HIVEDEX_CLAIM_FEE_ACCOUNT,
   HIVEDEX_MAX_BATCH_RECIPIENTS,
+  HIVEDEX_MAX_CHOSEN_NFT_ID,
+  HIVEDEX_MAX_IPFS_URI_BYTES,
   HIVEDEX_MAX_MEMO_BYTES,
   HIVEDEX_MAX_META_DESCRIPTION_BYTES,
   HIVEDEX_MAX_META_NAME_BYTES,
   HIVEDEX_MAX_META_URL_BYTES,
+  HIVEDEX_MAX_NFTS_PER_OP,
+  HIVEDEX_MAX_NFT_CAPACITY,
+  HIVEDEX_MAX_NFT_MINTERS,
+  HIVEDEX_MAX_NFT_MINTS_PER_OP,
+  HIVEDEX_MAX_NFT_PACKS_PER_OP,
+  HIVEDEX_MAX_NFT_PACK_ITEMS,
+  HIVEDEX_MAX_NFT_PACK_TABLE,
+  HIVEDEX_MAX_NFT_PACK_WEIGHT,
+  HIVEDEX_MAX_NFT_PRICE_RAW,
+  HIVEDEX_MAX_NFT_PROPS_BYTES,
+  HIVEDEX_MAX_NFT_RARITY_BYTES,
+  HIVEDEX_MAX_NFT_RENT_BLOCKS,
+  HIVEDEX_MAX_NFT_ROYALTY_BPS,
+  HIVEDEX_MAX_NFT_STAT_NAME_BYTES,
+  HIVEDEX_MAX_NFT_TYPES_PER_OP,
   HIVEDEX_MAX_PARTNER_FEE_BPS,
   HIVEDEX_MAX_PAYLOAD_BYTES,
   HIVEDEX_MAX_SUPPLY_CAP_RAW,
   HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS,
   HIVEDEX_MIN_CLAIM_BURN_RAW,
+  HIVEDEX_MIN_NFT_RENT_BLOCKS,
   HIVEDEX_MIN_ORDER_HIVE_RAW,
   HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS,
+  HIVEDEX_NFT_CAPACITY_PER_RESERVE,
   HIVEDEX_PROTOCOL_ID,
-  HIVEDEX_RESERVE_HIVE_RAW,
   HIVEDEX_RESERVED_SYMBOLS,
+  HIVEDEX_RESERVE_HIVE_RAW,
   HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT,
   HiveCustomJsonTuple,
   HiveOpTuple,
   HiveTransferTuple,
   L1Asset,
+  NftCollectionMetadata,
+  NftItem,
+  NftMintInput,
+  NftPropsInput,
+  NftStats,
+  NftTypeInput,
   TokenMetadata,
 } from './types.js';
 
@@ -673,4 +698,294 @@ export function buildOrderFill(params: {
     amt,
     `hivedex:fill:${params.claimId}`,
   );
+}
+
+// ---- NFTs (SPEC.md section 5) ----
+
+const CID_RE = /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,100})$/;
+const IPFS_PATH_SEGMENT_RE = /^[A-Za-z0-9._~-]+$/;
+
+/** Mirrors `validate_ipfs_uri` (crates/protocol/src/nft.rs). */
+export function assertValidIpfsUri(uri: string, label = 'address'): string {
+  const [cid, ...path] = uri.startsWith('ipfs://') ? uri.slice(7).split('/') : [''];
+  const pathOk = path.every((seg) => IPFS_PATH_SEGMENT_RE.test(seg) && seg !== '.' && seg !== '..');
+  if (uri.length > HIVEDEX_MAX_IPFS_URI_BYTES || !CID_RE.test(cid) || !pathOk) {
+    throw new Error(`${label} must be an ipfs:// address of at most ${HIVEDEX_MAX_IPFS_URI_BYTES} bytes: "${uri}"`);
+  }
+  return uri;
+}
+
+function assertNftText(value: string, label: string, maxBytes: number): string {
+  if (LONE_SURROGATE_RE.test(value) || UNSAFE_TEXT_RE.test(value) || INVISIBLE_FORMAT_RE.test(value) || COMBINING_ONLY_RE.test(value)) {
+    throw new Error(`${label} contains control, invisible or malformed characters`);
+  }
+  const bytes = new TextEncoder().encode(value).length;
+  if (bytes > maxBytes) {
+    throw new Error(`${label} (${bytes} bytes) exceeds ${maxBytes}-byte limit`);
+  }
+  return value;
+}
+
+function assertInt(value: number, label: string, min: number, max: number = Number.MAX_SAFE_INTEGER): number {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${label} must be an integer in ${min}..=${max}`);
+  }
+  return value;
+}
+
+/** `1..=max` entries, none repeated. */
+function assertDistinct<T>(values: readonly T[], label: string, max: number, min = 1): T[] {
+  if (values.length < min || values.length > max) {
+    throw new Error(`${label} must contain ${min}..=${max} entries`);
+  }
+  if (new Set(values).size !== values.length) {
+    throw new Error(`${label} cannot repeat an entry`);
+  }
+  return [...values];
+}
+
+function assertNftIds(ids: readonly number[], max = HIVEDEX_MAX_NFTS_PER_OP): number[] {
+  return assertDistinct(ids, 'ids', max).map((id) => assertInt(id, 'id', 1));
+}
+
+function assertMinters(minters: readonly string[]): string[] {
+  const clean = minters.map(assertValidHiveAccount);
+  if (clean.includes('null')) throw new Error('@null cannot be a minter');
+  return assertDistinct(clean, 'minters', HIVEDEX_MAX_NFT_MINTERS, 0);
+}
+
+function encodeCollectionMetadata(meta: NftCollectionMetadata): TokenMetadata {
+  const full = { name: meta.name, icon_url: meta.icon_url ?? '', website: meta.website ?? '', description: meta.description ?? '', metadata_uri: meta.metadata_uri ?? '' };
+  assertValidTokenMetadata(full);
+  if (!full.name) throw new Error('metadata.name is required');
+  if (full.icon_url) assertValidIpfsUri(full.icon_url, 'metadata.icon_url');
+  if (full.metadata_uri) assertValidIpfsUri(full.metadata_uri, 'metadata.metadata_uri');
+  return full;
+}
+
+/** `props` text for a set of stats. Throws if any reader would show it as plain text instead. */
+export function encodeNftStats(stats: NftStats): string {
+  if (typeof stats !== 'object' || stats === null || Array.isArray(stats)) {
+    throw new Error('stats must be an object of names and values');
+  }
+  for (const [name, value] of Object.entries(stats)) {
+    if (!name) throw new Error('a stat needs a name');
+    assertNftText(name, 'stat name', HIVEDEX_MAX_NFT_STAT_NAME_BYTES);
+    if (typeof value === 'string') {
+      assertNftText(value, `stat "${name}"`, HIVEDEX_MAX_NFT_PROPS_BYTES);
+    } else if (typeof value === 'number' ? !(Math.abs(value) <= Number.MAX_SAFE_INTEGER) : typeof value !== 'boolean') {
+      throw new Error(`stat "${name}" must be text, true/false, or a number up to 2^53 - 1`);
+    }
+  }
+  return assertNftText(JSON.stringify(stats), 'stats', HIVEDEX_MAX_NFT_PROPS_BYTES);
+}
+
+function encodeProps(input: { stats?: NftStats; props?: string }): string | undefined {
+  if (input.stats !== undefined && input.props !== undefined) {
+    throw new Error('give stats or props, not both');
+  }
+  if (input.stats !== undefined) return encodeNftStats(input.stats);
+  return input.props === undefined ? undefined : assertNftText(input.props, 'props', HIVEDEX_MAX_NFT_PROPS_BYTES);
+}
+
+function makeNftOp(sender: string, op: string, symbol: string, fields: Record<string, unknown> = {}, memo?: string): HiveCustomJsonTuple {
+  return assertPayloadFits(
+    makeCustomJson(sender, { op, symbol: assertValidSymbol(symbol), ...fields, ...(memo ? { memo } : {}) }),
+    memo,
+  );
+}
+
+/**
+ * Reserve the symbol and create a collection in one Hive transaction (Active key). Costs 50.000 HIVE for
+ * every 10,000 NFTs of `capacity`. `capacity`, `royaltyBps` and `mutableProps` can never change.
+ */
+export function buildNftReserveAndCreate(params: {
+  issuer: string;
+  symbol: string;
+  capacity: number;
+  royaltyBps: number;
+  mutableProps: boolean;
+  metadata: NftCollectionMetadata;
+  minters?: readonly string[];
+}): [HiveTransferTuple, HiveCustomJsonTuple] {
+  const capacity = assertInt(params.capacity, 'capacity', 1, HIVEDEX_MAX_NFT_CAPACITY);
+  const create = makeNftOp(params.issuer, 'nft.create_collection', params.symbol, {
+    capacity,
+    royalty_bps: assertInt(params.royaltyBps, 'royaltyBps', 0, HIVEDEX_MAX_NFT_ROYALTY_BPS),
+    mutable_props: params.mutableProps,
+    metadata: encodeCollectionMetadata(params.metadata),
+    minters: assertMinters(params.minters ?? []),
+  });
+  const reserve = makeHiveTransfer(
+    params.issuer,
+    HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT,
+    BigInt(HIVEDEX_RESERVE_HIVE_RAW) * BigInt(Math.ceil(capacity / HIVEDEX_NFT_CAPACITY_PER_RESERVE)),
+    `hivedex:reserve:${assertValidSymbol(params.symbol)}`,
+  );
+  return [reserve, create];
+}
+
+export function buildNftAddTypes(params: { issuer: string; symbol: string; types: readonly NftTypeInput[] }): HiveCustomJsonTuple {
+  const types = assertDistinct(params.types, 'types', HIVEDEX_MAX_NFT_TYPES_PER_OP).map((t) => {
+    if (!t.name) throw new Error('a type needs a name');
+    return {
+      name: assertNftText(t.name, 'name', HIVEDEX_MAX_META_NAME_BYTES),
+      image: assertValidIpfsUri(t.image, 'image'),
+      ...(t.rarity ? { rarity: assertNftText(t.rarity, 'rarity', HIVEDEX_MAX_NFT_RARITY_BYTES) } : {}),
+      ...(t.metadata_uri ? { metadata_uri: assertValidIpfsUri(t.metadata_uri, 'metadata_uri') } : {}),
+      ...(t.max_supply !== undefined ? { max_supply: assertInt(t.max_supply, 'max_supply', 1) } : {}),
+    };
+  });
+  return makeNftOp(params.issuer, 'nft.add_types', params.symbol, { types });
+}
+
+/** Turn a type into a pack of `items` draws from `table` (`[type, weight]`). Fixed for good, and only before any copy is minted. */
+export function buildNftSetPack(params: {
+  issuer: string;
+  symbol: string;
+  type: number;
+  items: number;
+  table: readonly (readonly [type: number, weight: number])[];
+}): HiveCustomJsonTuple {
+  const type = assertInt(params.type, 'type', 1);
+  const types = assertDistinct(params.table.map(([t]) => t), 'table', HIVEDEX_MAX_NFT_PACK_TABLE);
+  if (types.includes(type)) throw new Error('a pack cannot contain itself');
+  return makeNftOp(params.issuer, 'nft.set_pack', params.symbol, {
+    type,
+    items: assertInt(params.items, 'items', 1, HIVEDEX_MAX_NFT_PACK_ITEMS),
+    table: params.table.map(([t, weight]) => [assertInt(t, 'type', 1), assertInt(weight, 'weight', 1, HIVEDEX_MAX_NFT_PACK_WEIGHT)]),
+  });
+}
+
+/** Mint up to 100 NFTs. Entries with long `props` fill the 8,192-byte limit sooner: about 14 at full size. */
+export function buildNftMint(params: { sender: string; symbol: string; items: readonly NftMintInput[] }): HiveCustomJsonTuple {
+  if (params.items.length < 1 || params.items.length > HIVEDEX_MAX_NFT_MINTS_PER_OP) {
+    throw new Error(`items must contain 1..=${HIVEDEX_MAX_NFT_MINTS_PER_OP} entries`);
+  }
+  let lastId = 0;
+  const items = params.items.map((item) => {
+    const to = assertValidHiveAccount(item.to);
+    if (to === 'null') throw new Error('to cannot be @null');
+    if (item.id !== undefined) lastId = assertInt(item.id, 'id', lastId + 1, HIVEDEX_MAX_CHOSEN_NFT_ID);
+    const props = encodeProps(item);
+    return { to, type: assertInt(item.type, 'type', 1), ...(item.id !== undefined ? { id: item.id } : {}), ...(props ? { props } : {}) };
+  });
+  return makeNftOp(params.sender, 'nft.mint', params.symbol, { items });
+}
+
+/** Replace the whole `props` of up to 50 NFTs (issuer or minter, if the collection allows it). */
+export function buildNftSetProps(params: {
+  sender: string;
+  symbol: string;
+  items: readonly ({ id: number } & NftPropsInput)[];
+}): HiveCustomJsonTuple {
+  assertNftIds(params.items.map((i) => i.id));
+  return makeNftOp(params.sender, 'nft.set_props', params.symbol, {
+    items: params.items.map((i) => ({ id: i.id, props: encodeProps(i) ?? '' })),
+  });
+}
+
+/** Replace the accounts that may mint and edit `props` besides the issuer. */
+export function buildNftSetMinters(params: { issuer: string; symbol: string; minters: readonly string[] }): HiveCustomJsonTuple {
+  return makeNftOp(params.issuer, 'nft.set_minters', params.symbol, { minters: assertMinters(params.minters) });
+}
+
+export function buildNftSetMeta(params: { issuer: string; symbol: string; metadata: NftCollectionMetadata }): HiveCustomJsonTuple {
+  return makeNftOp(params.issuer, 'nft.set_meta', params.symbol, { metadata: encodeCollectionMetadata(params.metadata) });
+}
+
+/** Permanently end minting and adding types. */
+export function buildNftCloseMint(params: { issuer: string; symbol: string }): HiveCustomJsonTuple {
+  return makeNftOp(params.issuer, 'nft.close_mint', params.symbol);
+}
+
+/** Hand over the issuer role and clear the minters. `null` freezes the collection for good. */
+export function buildNftTransferIssuer(params: { issuer: string; symbol: string; newIssuer: string }): HiveCustomJsonTuple {
+  return makeNftOp(params.issuer, 'nft.transfer_issuer', params.symbol, { new_issuer: assertValidHiveAccount(params.newIssuer) });
+}
+
+export function buildNftTransfer(params: { sender: string; symbol: string; ids: readonly number[]; to: string; memo?: string }): HiveCustomJsonTuple {
+  const to = assertValidHiveAccount(params.to);
+  if (to === 'null') throw new Error('to cannot be @null; use buildNftBurn');
+  if (to === assertValidHiveAccount(params.sender)) throw new Error('to cannot be sender');
+  return makeNftOp(params.sender, 'nft.transfer', params.symbol, { ids: assertNftIds(params.ids), to }, params.memo);
+}
+
+export function buildNftBurn(params: { sender: string; symbol: string; ids: readonly number[]; memo?: string }): HiveCustomJsonTuple {
+  return makeNftOp(params.sender, 'nft.burn', params.symbol, { ids: assertNftIds(params.ids) }, params.memo);
+}
+
+/** Offer NFTs at `priceRaw` HIVE each: for sale, or for rent when `rentBlocks` is given. */
+export function buildNftList(params: {
+  seller: string;
+  symbol: string;
+  ids: readonly number[];
+  priceRaw: string;
+  expiryBlock: number;
+  rentBlocks?: number;
+}): HiveCustomJsonTuple {
+  return makeNftOp(params.seller, 'nft.list', params.symbol, {
+    ids: assertNftIds(params.ids),
+    price_hive: assertNftPrice(params.priceRaw),
+    expiry_block: assertInt(params.expiryBlock, 'expiryBlock', 1),
+    ...(params.rentBlocks !== undefined ? { rent_blocks: assertRentBlocks(params.rentBlocks) } : {}),
+  });
+}
+
+export function buildNftUnlist(params: { seller: string; symbol: string; ids: readonly number[] }): HiveCustomJsonTuple {
+  return makeNftOp(params.seller, 'nft.unlist', params.symbol, { ids: assertNftIds(params.ids) });
+}
+
+/** Open up to 10 packs. The packs are burned and their contents go to the sender. */
+export function buildNftOpen(params: { sender: string; symbol: string; ids: readonly number[] }): HiveCustomJsonTuple {
+  return makeNftOp(params.sender, 'nft.open', params.symbol, { ids: assertNftIds(params.ids, HIVEDEX_MAX_NFT_PACKS_PER_OP) });
+}
+
+function assertNftPrice(priceRaw: string): string {
+  const price = parseU128(priceRaw, 'priceRaw');
+  if (price < BigInt(HIVEDEX_MIN_ORDER_HIVE_RAW) || price > BigInt(HIVEDEX_MAX_NFT_PRICE_RAW)) {
+    throw new Error('priceRaw must be 0.100..=1,000,000,000.000 HIVE');
+  }
+  return price.toString();
+}
+
+function assertRentBlocks(blocks: number): number {
+  return assertInt(blocks, 'rentBlocks', HIVEDEX_MIN_NFT_RENT_BLOCKS, HIVEDEX_MAX_NFT_RENT_BLOCKS);
+}
+
+/**
+ * Step 1 of buying or renting: pay the lock fee to hold a listed NFT for 60 blocks. `priceRaw` and
+ * `rentBlocks` must equal the listing's, so a changed offer is refused. Never send it in one transaction
+ * with the payment: read the lock back from a trusted node first.
+ */
+export function buildNftLock(params: { buyer: string; symbol: string; id: number; priceRaw: string; rentBlocks?: number }): HiveTransferTuple {
+  const price = assertNftPrice(params.priceRaw);
+  const target = `${assertValidSymbol(params.symbol)}:${assertInt(params.id, 'id', 1)}:${price}`;
+  const memo = params.rentBlocks === undefined ? `hivedex:nft_claim:${target}` : `hivedex:nft_rent:${target}:${assertRentBlocks(params.rentBlocks)}`;
+  return makeHiveTransfer(params.buyer, HIVEDEX_CLAIM_FEE_ACCOUNT, computeRequiredClaimBurn(price), memo);
+}
+
+/**
+ * Step 2 of buying or renting: the transfers to seller, protocol and creator. **Sign all of them in one
+ * Hive transaction.** `item` must come from a trusted node just before signing. HIVE already sent cannot
+ * be returned by the protocol, so stop if few blocks are left before `item.lock.expires_block`.
+ */
+export function buildNftPayment(params: {
+  buyer: string;
+  item: Pick<NftItem, 'symbol' | 'id' | 'owner' | 'lock'>;
+}): HiveTransferTuple[] {
+  const buyer = assertValidHiveAccount(params.buyer);
+  const { lock, owner } = params.item;
+  if (!lock || lock.buyer !== buyer) throw new Error('this NFT is not locked by the buyer');
+  if (owner === buyer) throw new Error('buyer already owns this NFT');
+  const target = `${assertValidSymbol(params.item.symbol)}:${assertInt(params.item.id, 'id', 1)}`;
+  const transfers = [
+    makeHiveTransfer(buyer, owner, lock.seller_amount, `hivedex:nft_fill:${target}`),
+    makeHiveTransfer(buyer, HIVEDEX_CLAIM_FEE_ACCOUNT, lock.fee, `hivedex:nft_fee:${target}`),
+  ];
+  if (parseU128(lock.royalty, 'royalty') > BigInt(0)) {
+    if (!lock.royalty_to) throw new Error('the lock has a royalty but nobody to pay it to');
+    transfers.push(makeHiveTransfer(buyer, lock.royalty_to, lock.royalty, `hivedex:nft_royalty:${target}`));
+  }
+  return transfers;
 }

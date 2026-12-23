@@ -1,4 +1,223 @@
 {
+  "nft_reserve": [
+    "transfer",
+    {
+      "from": "maker",
+      "to": "hive-swap.com",
+      "amount": "100.000 HIVE",
+      "memo": "hivedex:reserve:KNIGHT"
+    }
+  ],
+  "nft_create": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "maker"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.create_collection\",\"symbol\":\"KNIGHT\",\"capacity\":10001,\"royalty_bps\":500,\"mutable_props\":true,\"metadata\":{\"name\":\"Knights\",\"icon_url\":\"ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\",\"website\":\"\",\"description\":\"\",\"metadata_uri\":\"\"},\"minters\":[\"knight.game\"]}"
+    }
+  ],
+  "nft_add_types": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "maker"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.add_types\",\"symbol\":\"KNIGHT\",\"types\":[{\"name\":\"Sword\",\"image\":\"ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\",\"rarity\":\"Common\"},{\"name\":\"Blade\",\"image\":\"ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\",\"metadata_uri\":\"ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\",\"max_supply\":100}]}"
+    }
+  ],
+  "nft_set_pack": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "maker"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.set_pack\",\"symbol\":\"KNIGHT\",\"type\":3,\"items\":5,\"table\":[[1,90],[2,10]]}"
+    }
+  ],
+  "nft_mint": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "knight.game"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.mint\",\"symbol\":\"KNIGHT\",\"items\":[{\"to\":\"alice\",\"type\":1,\"props\":\"{\\\"level\\\":12,\\\"class\\\":\\\"Mage\\\"}\"},{\"to\":\"bob\",\"type\":1,\"id\":5001}]}"
+    }
+  ],
+  "nft_set_props": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "knight.game"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.set_props\",\"symbol\":\"KNIGHT\",\"items\":[{\"id\":1,\"props\":\"{\\\"level\\\":13}\"},{\"id\":2,\"props\":\"a note\"}]}"
+    }
+  ],
+  "nft_set_minters": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "maker"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.set_minters\",\"symbol\":\"KNIGHT\",\"minters\":[\"knight.game\"]}"
+    }
+  ],
+  "nft_set_meta": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "maker"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.set_meta\",\"symbol\":\"KNIGHT\",\"metadata\":{\"name\":\"Knights 2\",\"icon_url\":\"\",\"website\":\"\",\"description\":\"\",\"metadata_uri\":\"\"}}"
+    }
+  ],
+  "nft_close_mint": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "maker"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.close_mint\",\"symbol\":\"KNIGHT\"}"
+    }
+  ],
+  "nft_transfer_issuer": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "maker"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.transfer_issuer\",\"symbol\":\"KNIGHT\",\"new_issuer\":\"studio\"}"
+    }
+  ],
+  "nft_transfer": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.transfer\",\"symbol\":\"KNIGHT\",\"ids\":[1,2],\"to\":\"bob\",\"memo\":\"gift\"}"
+    }
+  ],
+  "nft_burn": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.burn\",\"symbol\":\"KNIGHT\",\"ids\":[1]}"
+    }
+  ],
+  "nft_list": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.list\",\"symbol\":\"KNIGHT\",\"ids\":[7],\"price_hive\":\"10000\",\"expiry_block\":200001000}"
+    }
+  ],
+  "nft_list_rent": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.list\",\"symbol\":\"KNIGHT\",\"ids\":[7],\"price_hive\":\"10000\",\"expiry_block\":200001000,\"rent_blocks\":28800}"
+    }
+  ],
+  "nft_unlist": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.unlist\",\"symbol\":\"KNIGHT\",\"ids\":[7]}"
+    }
+  ],
+  "nft_open": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.open\",\"symbol\":\"KNIGHT\",\"ids\":[9,10]}"
+    }
+  ],
+  "nft_lock": [
+    "transfer",
+    {
+      "from": "bob",
+      "to": "hive-swap-fees",
+      "amount": "0.010 HIVE",
+      "memo": "hivedex:nft_claim:KNIGHT:7:10000"
+    }
+  ],
+  "nft_lock_rent": [
+    "transfer",
+    {
+      "from": "bob",
+      "to": "hive-swap-fees",
+      "amount": "0.010 HIVE",
+      "memo": "hivedex:nft_rent:KNIGHT:7:10000:28800"
+    }
+  ],
+  "nft_fill": [
+    "transfer",
+    {
+      "from": "bob",
+      "to": "alice",
+      "amount": "9.400 HIVE",
+      "memo": "hivedex:nft_fill:KNIGHT:7"
+    }
+  ],
+  "nft_fee": [
+    "transfer",
+    {
+      "from": "bob",
+      "to": "hive-swap-fees",
+      "amount": "0.100 HIVE",
+      "memo": "hivedex:nft_fee:KNIGHT:7"
+    }
+  ],
+  "nft_royalty": [
+    "transfer",
+    {
+      "from": "bob",
+      "to": "maker",
+      "amount": "0.500 HIVE",
+      "memo": "hivedex:nft_royalty:KNIGHT:7"
+    }
+  ],
   "token_reserve": [
     "transfer",
     {
