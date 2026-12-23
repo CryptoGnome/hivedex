@@ -1,0 +1,191 @@
+//! NFT op payloads and their validation (SPEC.md section 5).
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::constants::*;
+use crate::types::{
+    has_unsafe_text_chars, is_combining_mark, is_invisible_format_char, validate_opt_memo, AccountName,
+    ProtocolError, TokenMetadata,
+};
+use crate::ProtocolOp;
+
+/// One entry of `nft.add_types`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftTypeDef {
+    pub name: String,
+    pub image: String,
+    #[serde(default)]
+    pub rarity: String,
+    #[serde(default)]
+    pub metadata_uri: String,
+    /// Copies that can ever be minted; unlimited when absent.
+    #[serde(default)]
+    pub max_supply: Option<u64>,
+}
+
+/// One entry of `nft.mint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftMintItem {
+    pub to: AccountName,
+    #[serde(rename = "type")]
+    pub type_id: u64,
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub props: String,
+}
+
+/// One entry of `nft.set_props`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftPropsItem {
+    pub id: u64,
+    pub props: String,
+}
+
+/// `ipfs://<cid>[/<path>]`. The scheme and CID shape are checked; nodes never fetch the address.
+pub fn validate_ipfs_uri(uri: &str) -> Result<(), ProtocolError> {
+    let err = ProtocolError::InvalidPayload("must be an ipfs:// address of at most 128 bytes");
+    let Some(rest) = uri.strip_prefix("ipfs://").filter(|_| uri.len() <= MAX_IPFS_URI_BYTES) else {
+        return Err(err);
+    };
+    let mut parts = rest.split('/');
+    let cid = parts.next().unwrap_or_default();
+    let cid_v0 = cid.len() == 46
+        && cid.starts_with("Qm")
+        && cid.bytes().all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'));
+    let cid_v1 = (59..=101).contains(&cid.len())
+        && cid.starts_with('b')
+        && cid.bytes().skip(1).all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'));
+    let path_ok = parts.all(|seg| {
+        !matches!(seg, "" | "." | "..")
+            && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+    });
+    if (cid_v0 || cid_v1) && path_ok {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+/// Same character rules as a token `name`.
+fn validate_text(s: &str, max_bytes: usize) -> Result<(), ProtocolError> {
+    let combining_only =
+        s.chars().any(is_combining_mark) && s.chars().all(|c| is_combining_mark(c) || c.is_whitespace());
+    if s.len() > max_bytes || has_unsafe_text_chars(s) || s.chars().any(is_invisible_format_char) || combining_only {
+        return Err(ProtocolError::InvalidPayload("text too long or contains unsafe characters"));
+    }
+    Ok(())
+}
+
+fn validate_metadata(m: &TokenMetadata) -> Result<(), ProtocolError> {
+    m.validate()?;
+    m.validate_v3()?;
+    if m.name.is_empty() {
+        return Err(ProtocolError::InvalidPayload("collection name is required"));
+    }
+    for uri in [&m.icon_url, &m.metadata_uri] {
+        if !uri.is_empty() {
+            validate_ipfs_uri(uri)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_minters(minters: &[AccountName]) -> Result<(), ProtocolError> {
+    let distinct: BTreeSet<_> = minters.iter().collect();
+    if minters.len() > MAX_NFT_MINTERS
+        || distinct.len() != minters.len()
+        || minters.iter().any(|a| a.as_str() == NULL_ACCOUNT)
+    {
+        return Err(ProtocolError::InvalidPayload("minters must be at most 10 distinct accounts, not @null"));
+    }
+    Ok(())
+}
+
+fn validate_len(len: usize, max: usize) -> Result<(), ProtocolError> {
+    if (1..=max).contains(&len) {
+        Ok(())
+    } else {
+        Err(ProtocolError::InvalidPayload("empty list or too many entries in one op"))
+    }
+}
+
+/// `1..=MAX_NFTS_PER_OP` distinct ids.
+fn validate_ids(ids: impl ExactSizeIterator<Item = u64>) -> Result<(), ProtocolError> {
+    let len = ids.len();
+    validate_len(len, MAX_NFTS_PER_OP)?;
+    if ids.collect::<BTreeSet<_>>().len() != len {
+        return Err(ProtocolError::InvalidPayload("duplicate NFT id"));
+    }
+    Ok(())
+}
+
+impl ProtocolOp {
+    /// Ops that exist only from `NFT_ACTIVATION_BLOCK`.
+    pub fn is_nft(&self) -> bool {
+        matches!(
+            self,
+            Self::NftCreateCollection { .. }
+                | Self::NftAddTypes { .. }
+                | Self::NftMint { .. }
+                | Self::NftSetProps { .. }
+                | Self::NftSetMinters { .. }
+                | Self::NftSetMeta { .. }
+                | Self::NftCloseMint { .. }
+                | Self::NftTransferIssuer { .. }
+                | Self::NftTransfer { .. }
+                | Self::NftBurn { .. }
+        )
+    }
+
+    /// Limits of an NFT op that do not depend on state. Does nothing for other ops.
+    pub(crate) fn validate_nft(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::NftCreateCollection { capacity, royalty_bps, metadata, minters, .. } => {
+                if !(1..=MAX_NFT_CAPACITY).contains(capacity) || *royalty_bps > MAX_NFT_ROYALTY_BPS {
+                    return Err(ProtocolError::InvalidPayload("capacity or royalty_bps out of range"));
+                }
+                validate_metadata(metadata)?;
+                validate_minters(minters)
+            }
+            Self::NftAddTypes { types, .. } => {
+                validate_len(types.len(), MAX_NFT_TYPES_PER_OP)?;
+                for t in types {
+                    if t.name.is_empty() || t.max_supply == Some(0) {
+                        return Err(ProtocolError::InvalidPayload("a type needs a name, and max_supply above 0 if set"));
+                    }
+                    validate_text(&t.name, MAX_META_NAME_BYTES)?;
+                    validate_text(&t.rarity, MAX_NFT_RARITY_BYTES)?;
+                    validate_ipfs_uri(&t.image)?;
+                    if !t.metadata_uri.is_empty() {
+                        validate_ipfs_uri(&t.metadata_uri)?;
+                    }
+                }
+                Ok(())
+            }
+            Self::NftMint { items, .. } => {
+                validate_len(items.len(), MAX_NFT_MINTS_PER_OP)?;
+                for i in items {
+                    if i.to.as_str() == NULL_ACCOUNT || i.id.is_some_and(|id| id > MAX_CHOSEN_NFT_ID) {
+                        return Err(ProtocolError::InvalidPayload("cannot mint to @null or choose an id above 2^52"));
+                    }
+                    validate_text(&i.props, MAX_NFT_PROPS_BYTES)?;
+                }
+                Ok(())
+            }
+            Self::NftSetProps { items, .. } => {
+                validate_ids(items.iter().map(|i| i.id))?;
+                items.iter().try_for_each(|i| validate_text(&i.props, MAX_NFT_PROPS_BYTES))
+            }
+            Self::NftSetMinters { minters, .. } => validate_minters(minters),
+            Self::NftSetMeta { metadata, .. } => validate_metadata(metadata),
+            Self::NftTransfer { ids, memo, .. } | Self::NftBurn { ids, memo, .. } => {
+                validate_ids(ids.iter().copied())?;
+                validate_opt_memo(memo)
+            }
+            _ => Ok(()),
+        }
+    }
+}

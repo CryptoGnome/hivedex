@@ -9,6 +9,7 @@ use ruint::aliases::{U256, U512};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::nft;
 use crate::state::*;
 use crate::store::*;
 
@@ -189,6 +190,10 @@ struct OpMutations {
     intents_del: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     unstakes_del: BTreeSet<u64>,
+    /// NFT ops only; omitted from the hashed JSON otherwise so roots of pre-activation blocks are
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nft: Option<nft::NftMutations>,
     events: Vec<(String, String, serde_json::Value)>,
 }
 
@@ -239,6 +244,7 @@ impl OpMutations {
             && self.claims_del.is_empty()
             && self.intents_del.is_empty()
             && self.unstakes_del.is_empty()
+            && self.nft.is_none()
             && self.events.is_empty()
     }
 }
@@ -2223,6 +2229,9 @@ impl Engine {
                             {
                                 continue;
                             }
+                            if block.block_num < NFT_ACTIVATION_BLOCK && parsed.op.is_nft() {
+                                continue;
+                            }
                             let kind = op_kind_name(&parsed.op).to_string();
                             block_accounts.insert(parsed.sender.as_str().to_string());
                             if matches!(
@@ -2279,6 +2288,14 @@ impl Engine {
                                             for r in recipients {
                                                 block_accounts.insert(r.to.as_str().to_string());
                                             }
+                                        }
+                                        ProtocolOp::NftMint { items, .. } => {
+                                            for i in items {
+                                                block_accounts.insert(i.to.as_str().to_string());
+                                            }
+                                        }
+                                        ProtocolOp::NftTransfer { to, .. } => {
+                                            block_accounts.insert(to.as_str().to_string());
                                         }
                                         _ => {}
                                     }
@@ -2705,6 +2722,9 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let _ = w.open_table(CANDLES)?;
         let _ = w.open_table(CANDLES_BY_BUCKET)?;
         let _ = w.open_table(MARKET_STATS)?;
+        let _ = w.open_table(NFT_COLLECTIONS)?;
+        let _ = w.open_table(NFT_TYPES)?;
+        let _ = w.open_table(NFTS)?;
         let _ = w.open_table(PRUNE_QUEUE)?;
         let _ = w.open_table(PRUNE_DUE)?;
         let _ = w.open_table(NODES)?;
@@ -3454,6 +3474,10 @@ fn execute_protocol_op(
             }
             if read_token_w(w, symbol.as_str())?.is_some() {
                 return Err(EngineError::Rejected("token symbol already exists".into()));
+            }
+            // No collection can exist before `NFT_ACTIVATION_BLOCK`.
+            if nft::read_collection_w(w, symbol.as_str())?.is_some() {
+                return Err(EngineError::Rejected("symbol is used by an NFT collection".into()));
             }
             let res = read_reservation_w(w, symbol.as_str())?
                 .ok_or_else(|| EngineError::Rejected("symbol not reserved with 50.000 HIVE".into()))?;
@@ -4752,6 +4776,24 @@ fn execute_protocol_op(
         | ProtocolOp::NodeHeartbeat { .. }
         | ProtocolOp::SolverAnnounce { .. }
         | ProtocolOp::SolverRemove => {}
+
+        ProtocolOp::NftCreateCollection { .. }
+        | ProtocolOp::NftAddTypes { .. }
+        | ProtocolOp::NftMint { .. }
+        | ProtocolOp::NftSetProps { .. }
+        | ProtocolOp::NftSetMinters { .. }
+        | ProtocolOp::NftSetMeta { .. }
+        | ProtocolOp::NftCloseMint { .. }
+        | ProtocolOp::NftTransferIssuer { .. }
+        | ProtocolOp::NftTransfer { .. }
+        | ProtocolOp::NftBurn { .. } => {
+            let (changes, (kind, details)) = nft::execute(w, block_num, sender, &parsed.op)?;
+            if let ProtocolOp::NftCreateCollection { symbol, .. } = &parsed.op {
+                m.reservations_del.insert(symbol.as_str().to_string());
+            }
+            m.nft = Some(changes);
+            m.events.push((kind.into(), sender.to_string(), details));
+        }
     }
 
     Ok(m)
@@ -5089,7 +5131,9 @@ fn execute_l1_transfer(
             if tr.to != TOKEN_CREATE_FEE_ACCOUNT || tr.amount_raw < SYMBOL_RESERVE_HIVE_RAW {
                 return Ok(None);
             }
-            if read_token_w(w, symbol.as_str())?.is_some() {
+            if read_token_w(w, symbol.as_str())?.is_some()
+                || nft::read_collection_w(w, symbol.as_str())?.is_some()
+            {
                 return Err(EngineError::Rejected("symbol already exists".into()));
             }
             if let Some(existing) = read_reservation_w(w, symbol.as_str())? {
@@ -5770,6 +5814,10 @@ fn apply_mutations(
         }
     }
 
+    if let Some(changes) = &m.nft {
+        nft::apply(w, changes)?;
+    }
+
     let mut event_ids = Vec::new();
     if !m.events.is_empty() {
         let mut next_ev = read_meta_u64_w(w, "next_event_id")?;
@@ -6017,6 +6065,21 @@ fn compute_checkpoint_hashes(
         }
     }
 
+    if block_num >= NFT_ACTIVATION_BLOCK {
+        hash_str_bytes!(b"nft_collections", NFT_COLLECTIONS);
+        for (label, table) in [(&b"nft_types"[..], NFT_TYPES), (&b"nfts"[..], NFTS)] {
+            hash_framed(&mut h, label);
+            let t = w.open_table(table)?;
+            for entry in t.iter()? {
+                let (k, v) = entry?;
+                let (symbol, id) = k.value();
+                hash_framed(&mut h, symbol.as_bytes());
+                h.update(&id.to_be_bytes());
+                hash_framed(&mut h, v.value());
+            }
+        }
+    }
+
     Ok((h.root.finalize(), h.challenge.finalize()))
 }
 
@@ -6075,7 +6138,7 @@ fn read_hex_meta(
     Ok(hex::encode(read_bytes_meta(t, key)?))
 }
 
-fn read_token_w(w: &WriteTransaction, sym: &str) -> Result<Option<TokenRecord>, EngineError> {
+pub(crate) fn read_token_w(w: &WriteTransaction, sym: &str) -> Result<Option<TokenRecord>, EngineError> {
     let t = w.open_table(TOKENS)?;
     let res = match t.get(sym)? {
         Some(v) => Some(
@@ -6086,7 +6149,7 @@ fn read_token_w(w: &WriteTransaction, sym: &str) -> Result<Option<TokenRecord>, 
     Ok(res)
 }
 
-fn read_reservation_w(
+pub(crate) fn read_reservation_w(
     w: &WriteTransaction,
     sym: &str,
 ) -> Result<Option<ReservationRecord>, EngineError> {
@@ -6301,6 +6364,16 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::NodeHeartbeat { .. } => "node.heartbeat",
         ProtocolOp::SolverAnnounce { .. } => "solver.announce",
         ProtocolOp::SolverRemove => "solver.remove",
+        ProtocolOp::NftCreateCollection { .. } => "nft.create_collection",
+        ProtocolOp::NftAddTypes { .. } => "nft.add_types",
+        ProtocolOp::NftMint { .. } => "nft.mint",
+        ProtocolOp::NftSetProps { .. } => "nft.set_props",
+        ProtocolOp::NftSetMinters { .. } => "nft.set_minters",
+        ProtocolOp::NftSetMeta { .. } => "nft.set_meta",
+        ProtocolOp::NftCloseMint { .. } => "nft.close_mint",
+        ProtocolOp::NftTransferIssuer { .. } => "nft.transfer_issuer",
+        ProtocolOp::NftTransfer { .. } => "nft.transfer",
+        ProtocolOp::NftBurn { .. } => "nft.burn",
     }
 }
 

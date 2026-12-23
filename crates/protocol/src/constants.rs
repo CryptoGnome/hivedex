@@ -60,6 +60,11 @@ pub const SECURITY_V5_ACTIVATION_BLOCK: u64 = 112_770_000;
 /// `MAX_OPEN_ORDERS_GLOBAL_PER_ACCOUNT`.
 pub const STAKED_ORDER_LIMITS_ACTIVATION_BLOCK: u64 = 112_810_000;
 
+/// NFT consensus upgrade height (SPEC.md section 5). **Placeholder:** no height is chosen yet; set the
+/// real one at release, at least 72 hours ahead. Blocks below this ignore every `nft.*` op and
+/// `hivedex:nft_*` memo identically to prior releases.
+pub const NFT_ACTIVATION_BLOCK: u64 = 200_000_000;
+
 /// Blocks a finished order, claim, intent or unstake stays in consensus state: the history
 /// retention window plus one day (~8 days).
 pub const TERMINAL_RECORD_RETENTION_BLOCKS: u64 = HISTORY_RETENTION_BLOCKS + 28_800;
@@ -80,6 +85,7 @@ pub const CONSENSUS_ACTIVATIONS: &[(&str, u64)] = &[
     ("STATE_PRUNE", STATE_PRUNE_ACTIVATION_BLOCK),
     ("SECURITY_V5", SECURITY_V5_ACTIVATION_BLOCK),
     ("STAKED_ORDER_LIMITS", STAKED_ORDER_LIMITS_ACTIVATION_BLOCK),
+    ("NFT", NFT_ACTIVATION_BLOCK),
 ];
 
 /// Canonical mainnet `(block_num, state_root_hex)` checkpoints verified across independent nodes.
@@ -257,3 +263,25 @@ pub const CHECKPOINT_INTERVAL: u64 = 1_000;
 
 /// Non-consensus history retention window for `EVENTS` and `TX_RESULTS` on light nodes (~7 days).
 pub const HISTORY_RETENTION_BLOCKS: u64 = 201_600;
+
+/// Most NFTs one collection can hold at a time, and how many each `50.000 HIVE` reserved pays for.
+pub const MAX_NFT_CAPACITY: u64 = 100_000;
+pub const NFT_CAPACITY_PER_RESERVE: u64 = 10_000;
+
+/// Maximum creator royalty on NFT sales and rentals (10%).
+pub const MAX_NFT_ROYALTY_BPS: u16 = 1_000;
+
+pub const MAX_NFT_MINTERS: usize = 10;
+pub const MAX_NFT_TYPES: u64 = 10_000;
+
+/// Highest id a mint may choose. Automatic ids may pass it, so no chosen id can block later mints.
+pub const MAX_CHOSEN_NFT_ID: u64 = 1 << 52;
+
+/// Entries per `nft.add_types`, `nft.mint`, and `nft.set_props` / `nft.transfer` / `nft.burn` op.
+pub const MAX_NFT_TYPES_PER_OP: usize = 20;
+pub const MAX_NFT_MINTS_PER_OP: usize = 100;
+pub const MAX_NFTS_PER_OP: usize = 50;
+
+pub const MAX_NFT_RARITY_BYTES: usize = 32;
+pub const MAX_NFT_PROPS_BYTES: usize = 128;
+pub const MAX_IPFS_URI_BYTES: usize = 128;

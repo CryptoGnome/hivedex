@@ -109,13 +109,13 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 | `112,770,000` | `SECURITY_V5_ACTIVATION_BLOCK` | `token.distribute_stakers` and HP launch emission carry forward scaled division remainders (`acc_remainder`) so no reward dust is lost on high-stake/high-vest pools; order fills leaving unclaimable dust (`sell_available > 0`, `sell_claimed == 0`, `floor(rem_hive) == 0`) refund the dust to the seller and close the order; partial claims whose price is lowered by `SECURITY_V4` must still satisfy `order.min_fill_hive`. |
 | `112,810,000` | `STAKED_ORDER_LIMITS_ACTIVATION_BLOCK` | Per-market open sell order limit (`order.create`) scales with the seller's effective `SWAP` stake (`staked + delegated_in`, 8 decimals): `0 -> 25`, `100+ -> 50`, `1,000+ -> 100`, `10,000+ -> 200`, `50,000+ -> 300` (global ceiling remains `2,000`). |
 
-## 5. NFT Collections (DRAFT, not implemented)
+## 5. NFT Collections (DRAFT, not active)
 
-> **Status:** proposal for review. Nothing in this section is live, and no activation height is set. Formats and limits may still change. `NFT_BLOCK` below stands for the future `NFT_ACTIVATION_BLOCK`. Before that height every `nft.*` op and `hivedex:nft_*` memo is ignored exactly as releases without NFT support ignore it, and nothing here changes any earlier `state_root`.
+> **Status:** proposal for review. Nothing in this section is live, it is only partly implemented, and no activation height is chosen (the code holds a placeholder). Formats and limits may still change. `NFT_BLOCK` below stands for the future `NFT_ACTIVATION_BLOCK`. Before that height every `nft.*` op and `hivedex:nft_*` memo is ignored exactly as releases without NFT support ignore it, and nothing here changes any earlier `state_root`.
 
 ### 5.1 Records & Limits
 
-- **Collection:** `symbol`, `issuer`, `metadata`, `capacity`, `royalty_bps`, `mutable_props`, `minters`, `mint_closed`, and the counters `used`, `last_id`, `last_type`. `symbol`, `capacity`, `royalty_bps` and `mutable_props` never change.
+- **Collection:** `symbol`, `issuer`, `metadata`, `capacity`, `royalty_bps`, `mutable_props`, `minters`, `mint_closed`, `created_block`, `last_meta_block`, and the counters `used`, `last_id`, `last_type`. `symbol`, `capacity`, `royalty_bps` and `mutable_props` never change.
 - **Type** (what an item is): `type` (numbered `1, 2, 3...` in the order added), `name`, `image`, `rarity`, `metadata_uri`, `max_supply` (optional edition size), `minted`, `pack_only`, and an optional pack table. Nobody can edit or delete a type.
 - **NFT** (one copy): `id`, `owner`, `type`, `props`, `minted_block`, and at most one each of `listing`, `lock` and `rental`.
 - **Capacity** is how many NFTs may exist **at the same time**, not how many can ever be minted. An NFT uses `1` unit. A pack uses as many units as it has `items`, from mint until it is opened, so opening can never fail for lack of room. Burning frees units. `used <= capacity` always holds.
@@ -222,7 +222,7 @@ Events are hashed into `state_root`. Each has `symbol`, plus:
 | `nft.collection_created` | issuer | `capacity`, `royalty_bps`, `mutable_props` |
 | `nft.types_added` | issuer | `first_type`, `count` |
 | `nft.pack_set` | issuer | `type`, `items` |
-| `nft.minted` | sender | `items` (`[to, type, id]`), `recipients` |
+| `nft.minted` | sender | `items` (`[to, type, id]`), `recipients` (`[to, count]`) |
 | `nft.props_set` | sender | `ids` |
 | `nft.minters_set`, `nft.meta_updated`, `nft.mint_closed` | issuer | `minters` for the first |
 | `nft.issuer_transferred` | issuer | `new_issuer` |

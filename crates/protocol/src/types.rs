@@ -251,7 +251,7 @@ pub fn parse_hive_vests_amount(raw: &str) -> Result<u128, ProtocolError> {
         .ok_or(ProtocolError::Overflow)
 }
 
-fn has_unsafe_text_chars(s: &str) -> bool {
+pub(crate) fn has_unsafe_text_chars(s: &str) -> bool {
     s.chars().any(|c| {
         c.is_control()
             || matches!(
@@ -263,7 +263,7 @@ fn has_unsafe_text_chars(s: &str) -> bool {
 
 /// Unicode general category `Cf` (format: zero-width, joiners, bidi marks, BOM, tags, ...) plus the
 /// Hangul filler letters that also render as nothing.
-fn is_invisible_format_char(c: char) -> bool {
+pub(crate) fn is_invisible_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
@@ -294,7 +294,7 @@ fn is_invisible_format_char(c: char) -> bool {
 }
 
 /// Combining marks and variation selectors from the main combining blocks.
-fn is_combining_mark(c: char) -> bool {
+pub(crate) fn is_combining_mark(c: char) -> bool {
     matches!(
         c,
         '\u{0300}'..='\u{036F}'

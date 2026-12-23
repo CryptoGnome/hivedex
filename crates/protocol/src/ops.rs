@@ -1,6 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::constants::{MAX_BATCH_RECIPIENTS, MAX_PAYLOAD_BYTES, PROTOCOL_ID};
+use crate::nft::{NftMintItem, NftPropsItem, NftTypeDef};
 use crate::types::{
     is_canonical_u128_str, normalize_and_validate_node_url, opt_u128_str, u128_str, validate_opt_memo,
     validate_opt_node_field, AccountName, CustomJsonOp, ProtocolError, Symbol, TokenMetadata,
@@ -275,6 +276,51 @@ pub enum ProtocolOp {
     /// Remove the sender's announced Market Maker / Solver endpoint (Active or Posting auth).
     #[serde(rename = "solver.remove")]
     SolverRemove,
+
+    // NFT ops (active from `NFT_ACTIVATION_BLOCK`; Active authority only; SPEC.md section 5).
+    /// Create a collection, using the sender's active symbol reservation.
+    #[serde(rename = "nft.create_collection")]
+    NftCreateCollection {
+        symbol: Symbol,
+        capacity: u64,
+        royalty_bps: u16,
+        mutable_props: bool,
+        metadata: TokenMetadata,
+        #[serde(default)]
+        minters: Vec<AccountName>,
+    },
+    #[serde(rename = "nft.add_types")]
+    NftAddTypes { symbol: Symbol, types: Vec<NftTypeDef> },
+    #[serde(rename = "nft.mint")]
+    NftMint { symbol: Symbol, items: Vec<NftMintItem> },
+    #[serde(rename = "nft.set_props")]
+    NftSetProps { symbol: Symbol, items: Vec<NftPropsItem> },
+    /// Replace the accounts that may mint and edit properties besides the issuer.
+    #[serde(rename = "nft.set_minters")]
+    NftSetMinters { symbol: Symbol, minters: Vec<AccountName> },
+    #[serde(rename = "nft.set_meta")]
+    NftSetMeta { symbol: Symbol, metadata: TokenMetadata },
+    /// Permanently end minting and adding types.
+    #[serde(rename = "nft.close_mint")]
+    NftCloseMint { symbol: Symbol },
+    /// Hand over the issuer role (or `@null` to freeze the collection). Clears the minters.
+    #[serde(rename = "nft.transfer_issuer")]
+    NftTransferIssuer { symbol: Symbol, new_issuer: AccountName },
+    #[serde(rename = "nft.transfer")]
+    NftTransfer {
+        symbol: Symbol,
+        ids: Vec<u64>,
+        to: AccountName,
+        #[serde(default)]
+        memo: Option<String>,
+    },
+    #[serde(rename = "nft.burn")]
+    NftBurn {
+        symbol: Symbol,
+        ids: Vec<u64>,
+        #[serde(default)]
+        memo: Option<String>,
+    },
 }
 
 /// Authenticated and parsed protocol operation extracted from a Hive `custom_json`.
@@ -393,7 +439,7 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
             validate_opt_node_field(label, 48)?;
             validate_opt_node_field(contact, 64)?;
         }
-        _ => {}
+        other => other.validate_nft()?,
     }
 
     Ok(Some(ParsedCustomJson { sender, op }))

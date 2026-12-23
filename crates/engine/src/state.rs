@@ -488,3 +488,45 @@ pub struct MarketSummaryRecord {
     pub total_volume_hive: u128,
     pub total_trades: u64,
 }
+
+/// NFT collection keyed by symbol (SPEC.md section 5). `capacity`, `royalty_bps` and `mutable_props`
+/// never change after creation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftCollectionRecord {
+    pub symbol: String,
+    pub issuer: String,
+    pub metadata: TokenMetadata,
+    pub capacity: u64,
+    pub royalty_bps: u16,
+    pub mutable_props: bool,
+    pub minters: Vec<String>,
+    pub mint_closed: bool,
+    /// Capacity units in use; never above `capacity`.
+    pub used: u64,
+    pub last_id: u64,
+    pub last_type: u64,
+    pub created_block: u64,
+    pub last_meta_block: u64,
+}
+
+/// NFT type keyed by `(symbol, type)`: what an item is. Never edited or deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftTypeRecord {
+    pub name: String,
+    pub image: String,
+    pub rarity: String,
+    pub metadata_uri: String,
+    pub max_supply: Option<u64>,
+    /// Copies ever minted; burning does not lower it.
+    pub minted: u64,
+}
+
+/// One NFT keyed by `(symbol, id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftRecord {
+    pub owner: String,
+    #[serde(rename = "type")]
+    pub type_id: u64,
+    pub props: String,
+    pub minted_block: u64,
+}

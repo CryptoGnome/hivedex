@@ -1,4 +1,5 @@
 pub mod executor;
+mod nft;
 pub mod state;
 pub mod store;
 

@@ -62,6 +62,14 @@ pub const OPEN_INTENTS_BY_EXPIRY: TableDefinition<(u64, u64), ()> =
 pub const ACCOUNT_OPEN_INTENTS: TableDefinition<&str, u64> =
     TableDefinition::new("account_open_intents");
 
+/// NFT tables, hashed in `checkpoint_root` from `NFT_ACTIVATION_BLOCK`.
+/// Collections: `symbol -> NftCollectionRecord JSON`.
+pub const NFT_COLLECTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("nft_collections");
+/// Types: `(symbol, type) -> NftTypeRecord JSON`.
+pub const NFT_TYPES: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("nft_types");
+/// NFTs: `(symbol, id) -> NftRecord JSON`.
+pub const NFTS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("nfts");
+
 // ---------------------------------------------------------------------------
 // Non-Consensus Local Indexer Tables (never alter `state_root` / `checkpoint_root`)
 // ---------------------------------------------------------------------------

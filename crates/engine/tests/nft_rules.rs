@@ -4,8 +4,6 @@
 //!
 //! "Refused" is checked exactly: a block whose ops are all refused must have the `state_root` of an
 //! empty block, so a partial change or a stray event fails the test.
-//!
-//! Needs engine internals, so written with the code: `checkpoint_root` covers every NFT table.
 
 use hivedex_engine::*;
 use hivedex_protocol::*;
@@ -13,8 +11,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tempfile::{tempdir, TempDir};
 
-/// Placeholder until `NFT_ACTIVATION_BLOCK` exists in `hivedex-protocol`.
-const NFT_BLOCK: u64 = 200_000_000;
+const NFT_BLOCK: u64 = NFT_ACTIVATION_BLOCK;
 const MAX_CHOSEN_ID: u64 = 1 << 52;
 const IMG: &str = "ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
 const FEES: &str = CLAIM_FEE_ACCOUNT;
@@ -48,13 +45,14 @@ struct Sim {
     e: Engine,
     next: u64,
     root: Option<String>,
+    checkpoint: Option<String>,
 }
 
 impl Sim {
     fn at(first_block: u64) -> Self {
         let dir = tempdir().unwrap();
         let e = Engine::open_with_config(dir.path().join("n.redb"), first_block, EngineConfig { history_days: 0 }).unwrap();
-        Sim { _dir: dir, e, next: first_block, root: None }
+        Sim { _dir: dir, e, next: first_block, root: None, checkpoint: None }
     }
 
     /// Collection `KNIGHT` by `maker` (minter `game`): capacity 100, 5% royalty, editable props.
@@ -101,6 +99,7 @@ impl Sim {
             })
             .unwrap();
         self.root = Some(summary.state_root);
+        self.checkpoint = summary.checkpoint_root.or(self.checkpoint.take());
         self.next += 1;
         let mut done = vec![false; n];
         for r in self.e.get_tx_results(&tx_id).unwrap().unwrap_or_default() {
@@ -417,7 +416,30 @@ fn giving_the_issuer_role_to_null_freezes_the_collection() {
         s.no(who, props(1, "x"));
         s.no(who, add_types(json!([{"name": "A", "image": IMG}])));
     }
+    s.skip(SET_META_COOLDOWN_BLOCKS);
+    for who in ["maker", "game", "null"] {
+        s.no(who, json!({"op": "nft.set_meta", "symbol": "KNIGHT", "metadata": {"name": "New"}}));
+        s.no(who, minters(json!(["game"])));
+        s.no(who, issuer("maker"));
+    }
     s.assert_owner("alice", 1);
+}
+
+#[test]
+fn a_checkpoint_covers_every_nft_table() {
+    let run = |bps: u64, rarity: &str, p: &str| {
+        let mut s = Sim::at(NFT_BLOCK);
+        s.create("maker", "KNIGHT", json!({"royalty_bps": bps}));
+        s.ok("maker", add_types(json!([{"name": "A", "image": IMG, "rarity": rarity}])));
+        s.ok("maker", mint(vec![json!({"to": "alice", "type": 1, "props": p})]));
+        s.skip(1_001 - (s.next - NFT_BLOCK));
+        s.checkpoint.unwrap()
+    };
+    let base = run(1, "Common", "a");
+    assert_eq!(base, run(1, "Common", "a"));
+    for (table, other) in [("collections", run(2, "Common", "a")), ("types", run(1, "Rare", "a")), ("nfts", run(1, "Common", "b"))] {
+        assert_ne!(base, other, "checkpoint_root ignores {table}");
+    }
 }
 
 // ---- Types and artwork ------------------------------------------------------------------------
