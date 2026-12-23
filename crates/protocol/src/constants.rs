@@ -300,5 +300,7 @@ pub const MAX_NFT_MINTS_PER_OP: usize = 100;
 pub const MAX_NFTS_PER_OP: usize = 50;
 
 pub const MAX_NFT_RARITY_BYTES: usize = 32;
-pub const MAX_NFT_PROPS_BYTES: usize = 128;
+pub const MAX_NFT_PROPS_BYTES: usize = 512;
+/// Longest stat name in the optional `props` standard. Not a consensus rule.
+pub const MAX_NFT_STAT_NAME_BYTES: usize = 32;
 pub const MAX_IPFS_URI_BYTES: usize = 128;

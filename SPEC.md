@@ -122,7 +122,7 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 - **Edition size** (`max_supply` of a type) is how many copies can **ever** be minted. Burning does not free it.
 - **Ids** are integers, unique within a collection and strictly increasing, so a burned id never returns. A mint may choose an id up to `2^52`; otherwise the id is `last_id + 1`. Automatic ids may pass `2^52`, so no chosen id can block later mints or pack openings.
 - **Expiry is evaluated when a record is used**, with no hooks or prune queues. A listing is open while `block_num < listing.expiry_block`, a lock is active while `block_num <= lock.expires_block`, and a rental is active while `block_num < rental.until_block`. An expired one counts as absent, except for late payment (§5.4).
-- **Text:** `name` is `1..=64` bytes, `rarity` `0..=32`, `props` `0..=128`, all under the same character rules as a token `name` (§2). `props` is opaque to the protocol.
+- **Text:** `name` is `1..=64` bytes, `rarity` `0..=32`, `props` `0..=512`, all under the same character rules as a token `name` (§2). `props` is free text to the protocol; §5.10 is an optional standard for stats.
 - **IPFS addresses:** `image` (required) and `metadata_uri` (optional) are at most `128` bytes: `ipfs://`, then a CID, then an optional path. The CID is `Qm` plus 44 base58btc characters, or `b` plus `58..=100` characters from `a-z2-7`. A path has non-empty segments of `A-Z a-z 0-9 . _ ~ -`, none of them `.` or `..`. Any other scheme, including `https://`, is rejected. Nodes never fetch the address, so they do not know whether the file exists.
 
 ### 5.2 Operations
@@ -153,7 +153,7 @@ Every op needs exactly 1 Active authority. Ids, types and block counts are JSON 
 ```json
 {"op":"nft.create_collection","symbol":"KNIGHT","capacity":10000,"royalty_bps":500,"mutable_props":true,"metadata":{"name":"Knights"},"minters":["knight.game"]}
 {"op":"nft.add_types","symbol":"KNIGHT","types":[{"name":"Iron Sword","image":"ipfs://bafk.../sword.png","rarity":"Common"},{"name":"Dragon Blade","image":"ipfs://bafk.../blade.png","rarity":"Legendary","max_supply":100}]}
-{"op":"nft.mint","symbol":"KNIGHT","items":[{"to":"alice","type":1},{"to":"bob","type":1,"id":5001,"props":"lvl=3"}]}
+{"op":"nft.mint","symbol":"KNIGHT","items":[{"to":"alice","type":1},{"to":"bob","type":1,"id":5001,"props":"{\"level\":3,\"class\":\"Mage\"}"}]}
 {"op":"nft.list","symbol":"KNIGHT","ids":[5001],"price_hive":"10000","expiry_block":113000000}
 ```
 
@@ -244,3 +244,22 @@ Events are hashed into `state_root`. Each has `symbol`, plus:
 - **Pack odds are weights, not stock.** An issuer can open its own packs and use up limited types. Clients must show how many copies of each limited type are left.
 - **The witness producing a block can influence packs opened in it.** By changing what its block contains or how it is signed, a witness running modified software can try many block ids and publish the one it prefers. This is hard to prove. Players and issuers cannot do it without that witness. Collections whose packs hold very valuable items should take this into account.
 - **Artwork can disappear.** The chain stores an address, not the file.
+
+### 5.10 Stats (optional standard)
+
+How to give an NFT stats that every node, site and game reads the same way. **It is optional.** An NFT without stats, or with any other text in `props`, is just as valid.
+
+- **Changing stats go in `props`** as one flat JSON object of `name: value`:
+
+```json
+{"level":12,"hp":340,"attack":55,"crit_chance":2.5,"class":"Mage","shiny":true}
+```
+
+- **Name:** `1..=32` bytes, used once. Prefer lowercase with `_` between words; sites show `crit_chance` as "Crit chance". Suggested common names: `level`, `xp`, `hp`, `attack`, `defense`, `speed`, `class`.
+- **Value:** text, a number between `-(2^53 - 1)` and `2^53 - 1`, or `true`/`false`. No `null`, lists or nested objects. Names and text follow the character rules of §5.1, also when written as JSON escapes.
+- **All or nothing:** if any part breaks these rules, readers treat the whole `props` as plain text and show no stats. The op itself still succeeds, so clients should check before signing.
+- **Fixed traits go in the type's `metadata_uri`**, an IPFS JSON file using the common NFT layout: `{"description": "...", "attributes": [{"trait_type": "class", "value": "Mage"}]}`. These are the same for every copy and never change. If an NFT has a stat with exactly the same name, the NFT's own value is shown instead.
+- **For other apps**, a stat converts to that layout as `{"trait_type": name, "value": value}`, in the order written.
+- **Who can change stats:** the issuer or a minter, only if the collection was created with `mutable_props`. Never the owner, and never while a buyer's lock is active.
+- **To change one stat**, send the whole object again: `nft.set_props` replaces `props`. About a dozen full-size `props` fit in one op.
+- This section is not a consensus rule, so it can be extended without a network upgrade.

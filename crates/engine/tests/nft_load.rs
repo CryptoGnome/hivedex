@@ -63,10 +63,11 @@ fn ten_full_collections() {
             assert_eq!(s.ops_applied, 10);
             mint_ms.push(t.as_millis());
         }
-        for k in 0..80u64 {
-            let (_, s) = apply((0..25).map(|i| op(json!({"op": "nft.set_props", "symbol": sym,
-                "items": (1..=50).map(|j| json!({"id": (k * 25 + i) * 50 + j, "props": props})).collect::<Vec<_>>()}))).collect());
-            assert_eq!(s.ops_applied, 25);
+        for ids in (1..=100_000u64).collect::<Vec<_>>().chunks(1_000) {
+            let ops: Vec<_> = ids.chunks(14).map(|ids| op(json!({"op": "nft.set_props", "symbol": sym,
+                "items": ids.iter().map(|id| json!({"id": id, "props": props})).collect::<Vec<_>>()}))).collect();
+            let n = ops.len() as u64;
+            assert_eq!(apply(ops).1.ops_applied, n);
         }
     }
     let (mut plain, mut checks) = (vec![], vec![]);

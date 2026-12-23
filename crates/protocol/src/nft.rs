@@ -1,8 +1,11 @@
 //! NFT op payloads and their validation (SPEC.md section 5).
 
 use std::collections::BTreeSet;
+use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::constants::*;
 use crate::types::{
@@ -77,6 +80,50 @@ fn validate_text(s: &str, max_bytes: usize) -> Result<(), ProtocolError> {
         return Err(ProtocolError::InvalidPayload("text too long or contains unsafe characters"));
     }
     Ok(())
+}
+
+/// The stats in an NFT's `props`, in the order written, if they follow the optional standard (SPEC.md
+/// section 5.10). `None` means plain text. For readers only: consensus stores any text, so the standard
+/// can grow without an upgrade.
+pub fn nft_stats(props: &str) -> Option<Vec<(String, Value)>> {
+    struct Stats(Vec<(String, Value)>);
+
+    impl<'de> Deserialize<'de> for Stats {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Members;
+            impl<'de> Visitor<'de> for Members {
+                type Value = Stats;
+
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("a JSON object of stats")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Stats, A::Error> {
+                    let mut out: Vec<(String, Value)> = Vec::new();
+                    while let Some((name, value)) = map.next_entry::<String, Value>()? {
+                        let ok = !name.is_empty()
+                            && validate_text(&name, MAX_NFT_STAT_NAME_BYTES).is_ok()
+                            && out.iter().all(|(seen, _)| *seen != name)
+                            && match &value {
+                                Value::Bool(_) => true,
+                                Value::String(s) => validate_text(s, MAX_NFT_PROPS_BYTES).is_ok(),
+                                // The largest whole number JavaScript holds exactly.
+                                Value::Number(n) => n.as_f64().is_some_and(|n| n.abs() <= 9_007_199_254_740_991.0),
+                                _ => false,
+                            };
+                        if !ok {
+                            return Err(A::Error::custom("not a stat"));
+                        }
+                        out.push((name, value));
+                    }
+                    Ok(Stats(out))
+                }
+            }
+            d.deserialize_map(Members)
+        }
+    }
+
+    serde_json::from_str::<Stats>(props).ok().map(|s| s.0)
 }
 
 fn validate_metadata(m: &TokenMetadata) -> Result<(), ProtocolError> {

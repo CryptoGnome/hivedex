@@ -564,7 +564,7 @@ fn one_bad_entry_refuses_the_whole_mint() {
     let good = json!({"to": "alice", "type": 1});
     for bad in [
         json!({"to": "null", "type": 1}), json!({"to": "alice", "type": 0}), json!({"to": "alice", "type": 3}),
-        json!({"to": "Not Valid", "type": 1}), json!({"to": "alice", "type": 1, "props": "x".repeat(129)}),
+        json!({"to": "Not Valid", "type": 1}), json!({"to": "alice", "type": 1, "props": "x".repeat(513)}),
         json!({"to": "alice", "type": 1, "props": "a\u{200B}b"}),
     ] {
         s.no("maker", mint(vec![good.clone(), bad, good.clone()]));
@@ -580,9 +580,13 @@ fn one_bad_entry_refuses_the_whole_mint() {
 fn props_change_only_when_the_collection_allows_it() {
     let mut s = Sim::with_nfts(2);
     s.ok("game", props(1, "lvl=2"));
-    s.ok("maker", props(1, &"x".repeat(128)));
+    s.ok("maker", props(1, &"x".repeat(512)));
+    // Stats are optional: a good card, a broken one and plain text are all stored.
+    for p in [r#"{"level":12,"class":"Mage"}"#, r#"{"level":12"#, "just a note", ""] {
+        s.ok("game", props(1, p));
+    }
     s.no("alice", props(1, "lvl=99"));
-    s.no("game", props(1, &"x".repeat(129)));
+    s.no("game", props(1, &"x".repeat(513)));
     s.no("game", props(3, "x"));
     let set = |items: Value| json!({"op": "nft.set_props", "symbol": "KNIGHT", "items": items});
     s.no("game", set(json!([{"id": 1, "props": "a"}, {"id": 3, "props": "a"}])));
