@@ -113,7 +113,7 @@ test('client reads pages with the right addresses', async () => {
   const real = globalThis.fetch;
   globalThis.fetch = (async (url: string) => {
     seen.push(String(url));
-    return new Response(JSON.stringify({ ok: true, synced_block: 5, next_cursor: null, items: [], types: [], collections: [], collection: { symbol: 'KNIGHT' }, item: { id: 7 } }));
+    return new Response(JSON.stringify({ ok: true, next_cursor: null, items: [], types: [], collections: [], collection: { symbol: 'KNIGHT' }, item: { id: 7 } }));
   }) as typeof fetch;
   try {
     const c = new sdk.HiveDexClient(['https://n.test']);
@@ -121,8 +121,7 @@ test('client reads pages with the right addresses', async () => {
     assert.equal((await c.getNftCollection('knight')).symbol, 'KNIGHT');
     await c.getNftTypes('KNIGHT');
     await c.getNftItems('KNIGHT', { type: 1, rarity: 'Very Rare', listed: 'sale', cursor: '100:7' });
-    const one = await c.getNftItem('KNIGHT', 7);
-    assert.deepEqual([one.item.id, one.synced_block], [7, 5]);
+    assert.equal((await c.getNftItem('KNIGHT', 7)).id, 7);
     await c.getAccountNfts('Bob', { role: 'buyer', symbol: 'knight' });
   } finally {
     globalThis.fetch = real;

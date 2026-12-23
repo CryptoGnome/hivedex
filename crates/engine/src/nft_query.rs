@@ -1,7 +1,8 @@
 //! Read-only NFT queries for the API. Nothing here is part of consensus.
 //!
 //! Listings, locks and rentals are shown only while they would still count in the next block, so a
-//! reader never has to compare block numbers.
+//! reader never has to compare block numbers. Answers carry no block number of their own: readers compare
+//! them between nodes, which are often a block apart.
 
 use std::collections::HashMap;
 use std::ops::Bound::{Excluded, Unbounded};
@@ -62,7 +63,6 @@ pub struct NftFilter {
 /// One page, read from a single state.
 #[derive(Debug, Clone)]
 pub struct NftPage<T, C> {
-    pub synced_block: u64,
     pub items: Vec<T>,
     pub next: Option<C>,
 }
@@ -187,15 +187,15 @@ impl Engine {
         limit: usize,
     ) -> Result<NftPage<NftCollectionView, String>, EngineError> {
         let r = self.begin_read()?;
-        let synced_block = read_synced_block(&r)?;
-        let mut page = NftPage { synced_block, items: vec![], next: None };
+        let next_block = read_synced_block(&r)? + 1;
+        let mut page = NftPage { items: vec![], next: None };
         for entry in r.open_table(NFT_COLLECTIONS)?.range::<&str>((Excluded(after.unwrap_or("")), Unbounded))? {
             let (k, v) = entry?;
             if page.items.len() == limit {
                 page.next = page.items.last().map(|c: &NftCollectionView| c.collection.symbol.clone());
                 break;
             }
-            let floor_hive = floor(&r, k.value(), synced_block + 1)?;
+            let floor_hive = floor(&r, k.value(), next_block)?;
             page.items.push(NftCollectionView { collection: decode_bytes(v.value())?, floor_hive });
         }
         Ok(page)
@@ -212,7 +212,7 @@ impl Engine {
         if r.open_table(NFT_COLLECTIONS)?.get(symbol)?.is_none() {
             return Ok(None);
         }
-        let mut page = NftPage { synced_block: read_synced_block(&r)?, items: vec![], next: None };
+        let mut page = NftPage { items: vec![], next: None };
         for entry in r.open_table(NFT_TYPES)?.range((Excluded((symbol, after)), Unbounded))? {
             let (k, v) = entry?;
             if k.value().0 != symbol {
@@ -228,15 +228,15 @@ impl Engine {
         Ok(Some(page))
     }
 
-    pub fn get_nft(&self, symbol: &str, id: u64) -> Result<Option<(u64, NftView)>, EngineError> {
+    pub fn get_nft(&self, symbol: &str, id: u64) -> Result<Option<NftView>, EngineError> {
         let r = self.begin_read()?;
-        let synced_block = read_synced_block(&r)?;
+        let next_block = read_synced_block(&r)? + 1;
         let Some(nft) = decode::<NftRecord>(r.open_table(NFTS)?.get((symbol, id))?)? else {
             return Ok(None);
         };
         let mut types = Types { r: &r, seen: HashMap::new() };
         let ty = types.get(symbol, nft.type_id)?;
-        Ok(Some((synced_block, view(symbol, id, nft, ty, synced_block + 1))))
+        Ok(Some(view(symbol, id, nft, ty, next_block)))
     }
 
     /// NFTs of a collection in id order, or cheapest first when `filter.listed` is set. `None` if there
@@ -254,7 +254,7 @@ impl Engine {
         }
         let next_block = read_synced_block(&r)? + 1;
         let mut types = Types { r: &r, seen: HashMap::new() };
-        let mut page = NftPage { synced_block: next_block - 1, items: vec![], next: None };
+        let mut page = NftPage { items: vec![], next: None };
         // Returns false once the page is full.
         let mut consider = |key: NftCursor, nft: NftRecord, rows: usize| -> Result<bool, EngineError> {
             if page.items.len() == limit || rows == MAX_ROWS_PER_PAGE {
@@ -322,7 +322,7 @@ impl Engine {
         let r = self.begin_read()?;
         let next_block = read_synced_block(&r)? + 1;
         let mut types = Types { r: &r, seen: HashMap::new() };
-        let mut page = NftPage { synced_block: next_block - 1, items: vec![], next: None };
+        let mut page = NftPage { items: vec![], next: None };
         let (from_symbol, from_id) = after.unwrap_or((symbol.unwrap_or(""), 0));
         let nfts = r.open_table(NFTS)?;
         let index = r.open_table(NFTS_BY_ACCOUNT)?;

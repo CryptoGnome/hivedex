@@ -155,8 +155,9 @@ export class HiveDexClient {
     return this.getNft(`collections/${encodeURIComponent(symbol.toUpperCase())}/items`, params);
   }
 
-  async getNftItem(symbol: string, id: number): Promise<{ synced_block: number; item: NftItem }> {
-    return this.getNft(`collections/${encodeURIComponent(symbol.toUpperCase())}/items/${id}`);
+  async getNftItem(symbol: string, id: number): Promise<NftItem> {
+    const res = await this.getNft<{ item: NftItem }>(`collections/${encodeURIComponent(symbol.toUpperCase())}/items/${id}`);
+    return res.item;
   }
 
   /** NFTs an account owns (default), rents, or has locked and still has to pay for. */

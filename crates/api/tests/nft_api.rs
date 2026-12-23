@@ -177,7 +177,6 @@ async fn one_nft_shows_its_type_and_stats() {
     let props = r#"{"level":12,"class":"Mage"}"#;
     n.op("maker", json!({"op": "nft.set_props", "items": [{"id": 1, "props": props}, {"id": 2, "props": "just a note"}]}));
     let v = n.get(&format!("{ITEMS}/1")).await;
-    assert_eq!(v["synced_block"], json!(n.next - 1));
     let i = &v["item"];
     assert_eq!((&i["id"], &i["owner"], &i["type"], &i["name"]), (&json!(1), &json!("alice"), &json!(1), &json!("Sword")));
     assert_eq!((&i["image"], &i["rarity"], &i["is_pack"]), (&json!(IMG), &json!("Common"), &json!(false)));
@@ -193,6 +192,7 @@ async fn pages_never_skip_or_repeat_and_filters_combine() {
     n.op("maker", json!({"op": "nft.mint", "items": [{"to": "bob", "type": 1, "id": 5_000}]}));
     n.op("alice", json!({"op": "nft.burn", "ids": [4]}));
     let every: Vec<u64> = (1..=15).filter(|i| *i != 4).chain([5_000]).collect();
+    assert_eq!(n.all("/v1/nft/accounts/alice?limit=3").await, (1..=10).filter(|i| *i != 4).collect::<Vec<_>>());
     for limit in [1, 3, 7, 100] {
         assert_eq!(n.all(&format!("{ITEMS}?limit={limit}")).await, every);
     }
@@ -289,6 +289,27 @@ async fn account_pages_cover_every_collection_and_one_at_a_time() {
     let v = n.get("/v1/nft/accounts/alice?symbol=AXE").await;
     assert_eq!((ids(&v), &v["items"][0]["symbol"]), (vec![1, 2, 3], &json!("AXE")));
     assert!(n.ids("/v1/nft/accounts/ali").await.is_empty(), "accounts sharing a prefix must not mix");
+}
+
+/// The site compares answers from several nodes as text before it signs (`verified-client.ts`), and honest
+/// nodes are often a block apart.
+#[tokio::test]
+async fn nodes_a_block_apart_give_identical_answers() {
+    let mut n = node();
+    n.list("alice", &[1], 10_000, 1_000, None);
+    n.send(vec![pay("bob", CLAIM_FEE_ACCOUNT, 10, "hivedex:nft_claim:KNIGHT:1:10000")]);
+    let paths = [
+        "/v1/nft/collections", "/v1/nft/collections/KNIGHT", "/v1/nft/collections/KNIGHT/types", ITEMS,
+        "/v1/nft/collections/KNIGHT/items/1", "/v1/nft/accounts/bob?role=buyer",
+    ];
+    let mut before = vec![];
+    for path in paths {
+        before.push(n.get(path).await);
+    }
+    n.send(vec![]);
+    for (path, old) in paths.iter().zip(before) {
+        assert_eq!(n.get(path).await, old, "{path}");
+    }
 }
 
 #[tokio::test]

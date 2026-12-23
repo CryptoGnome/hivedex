@@ -26,9 +26,9 @@ fn bad_cursor() -> Response {
     bad("INVALID_CURSOR", "cursor must be a next_cursor from the same query")
 }
 
-/// `{ok, synced_block, <name>: [...], next_cursor}`; `next_cursor` is `null` on the last page.
+/// `{ok, <name>: [...], next_cursor}`; `next_cursor` is `null` on the last page.
 fn page<T: Serialize, C>(name: &str, p: NftPage<T, C>, cursor: impl FnOnce(C) -> String) -> Response {
-    let mut body = json!({ "ok": true, "synced_block": p.synced_block, "next_cursor": p.next.map(cursor) });
+    let mut body = json!({ "ok": true, "next_cursor": p.next.map(cursor) });
     body[name] = json!(p.items);
     Json(body).into_response()
 }
@@ -103,9 +103,7 @@ async fn list_items(State(st): State<AppState>, Path(symbol): Path<String>, Quer
 async fn get_item(State(st): State<AppState>, Path((symbol, id)): Path<(String, u64)>) -> Response {
     let symbol = symbol.to_ascii_uppercase();
     match run_engine("nft_item", &st, move |e| e.get_nft(&symbol, id)).await {
-        Ok(Some((synced_block, item))) => {
-            Json(json!({ "ok": true, "synced_block": synced_block, "item": item })).into_response()
-        }
+        Ok(Some(item)) => Json(json!({ "ok": true, "item": item })).into_response(),
         Ok(None) => api_err(StatusCode::NOT_FOUND, "NOT_FOUND", "NFT not found"),
         Err(resp) => resp,
     }

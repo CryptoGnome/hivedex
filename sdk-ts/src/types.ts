@@ -280,7 +280,6 @@ export interface NftItem {
 }
 
 export interface NftPageInfo {
-  synced_block: number;
   /** Pass back as `cursor`; null on the last page. */
   next_cursor: string | null;
 }
