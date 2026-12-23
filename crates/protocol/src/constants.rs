@@ -277,7 +277,18 @@ pub const MAX_NFT_TYPES: u64 = 10_000;
 /// Highest id a mint may choose. Automatic ids may pass it, so no chosen id can block later mints.
 pub const MAX_CHOSEN_NFT_ID: u64 = 1 << 52;
 
-/// Entries per `nft.add_types`, `nft.mint`, and `nft.set_props` / `nft.transfer` / `nft.burn` op.
+/// Highest price of one NFT (1,000,000,000.000 HIVE). The lowest is `MIN_ORDER_HIVE_V2_RAW`.
+pub const MAX_NFT_PRICE_RAW: u128 = 1_000_000_000_000;
+
+/// Protocol fee on NFT sales and rentals (1%), paid by the buyer out of the price.
+pub const NFT_SALE_FEE_BPS: u16 = 100;
+
+/// Rental length: 1 to 90 days.
+pub const MIN_NFT_RENT_BLOCKS: u64 = 28_800;
+pub const MAX_NFT_RENT_BLOCKS: u64 = 2_592_000;
+
+/// Entries per `nft.add_types`, `nft.mint`, and `nft.set_props`, `nft.transfer`, `nft.burn`,
+/// `nft.list` and `nft.unlist` op.
 pub const MAX_NFT_TYPES_PER_OP: usize = 20;
 pub const MAX_NFT_MINTS_PER_OP: usize = 100;
 pub const MAX_NFTS_PER_OP: usize = 50;

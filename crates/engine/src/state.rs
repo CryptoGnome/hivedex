@@ -529,4 +529,56 @@ pub struct NftRecord {
     pub type_id: u64,
     pub props: String,
     pub minted_block: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing: Option<NftListing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<NftLock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rental: Option<NftRental>,
+}
+
+impl NftRecord {
+    pub fn open_listing(&self, block_num: u64) -> Option<&NftListing> {
+        self.listing.as_ref().filter(|l| block_num < l.expiry_block)
+    }
+
+    pub fn active_lock(&self, block_num: u64) -> Option<&NftLock> {
+        self.lock.as_ref().filter(|l| block_num <= l.expires_block)
+    }
+
+    pub fn active_rental(&self, block_num: u64) -> Option<&NftRental> {
+        self.rental.as_ref().filter(|r| block_num < r.until_block)
+    }
+}
+
+/// An offer to sell an NFT, or to rent it out when `rent_blocks` is set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftListing {
+    #[serde(with = "u128_str")]
+    pub price_hive: u128,
+    pub expiry_block: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rent_blocks: Option<u64>,
+}
+
+/// A buyer's or renter's reservation, with every amount fixed when it was made. The seller is the
+/// NFT's owner, who cannot change without deleting the lock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftLock {
+    pub buyer: String,
+    pub expires_block: u64,
+    #[serde(with = "u128_str")]
+    pub seller_amount: u128,
+    #[serde(with = "u128_str")]
+    pub royalty: u128,
+    /// `None` when no royalty is due.
+    pub royalty_to: Option<String>,
+    #[serde(with = "u128_str")]
+    pub fee: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftRental {
+    pub renter: String,
+    pub until_block: u64,
 }

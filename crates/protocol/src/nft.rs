@@ -137,6 +137,8 @@ impl ProtocolOp {
                 | Self::NftTransferIssuer { .. }
                 | Self::NftTransfer { .. }
                 | Self::NftBurn { .. }
+                | Self::NftList { .. }
+                | Self::NftUnlist { .. }
         )
     }
 
@@ -185,6 +187,16 @@ impl ProtocolOp {
                 validate_ids(ids.iter().copied())?;
                 validate_opt_memo(memo)
             }
+            Self::NftList { ids, price_hive, rent_blocks, .. } => {
+                validate_ids(ids.iter().copied())?;
+                if !(MIN_ORDER_HIVE_V2_RAW..=MAX_NFT_PRICE_RAW).contains(price_hive)
+                    || rent_blocks.is_some_and(|b| !(MIN_NFT_RENT_BLOCKS..=MAX_NFT_RENT_BLOCKS).contains(&b))
+                {
+                    return Err(ProtocolError::InvalidPayload("price_hive or rent_blocks out of range"));
+                }
+                Ok(())
+            }
+            Self::NftUnlist { ids, .. } => validate_ids(ids.iter().copied()),
             _ => Ok(()),
         }
     }

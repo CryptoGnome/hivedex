@@ -230,7 +230,7 @@ Events are hashed into `state_root`. Each has `symbol`, plus:
 | `nft.burned` | owner | `ids`, `memo` |
 | `nft.listed` | owner | `ids`, `price_hive`, `expiry_block`, `rent_blocks` |
 | `nft.unlisted` | owner | `ids` |
-| `nft.locked` | buyer | `id`, `seller`, `price_hive`, `seller_amount`, `royalty`, `royalty_to`, `fee`, `rent_blocks`, `expires_block` |
+| `nft.locked` | buyer | `id`, `seller`, `price_hive`, `seller_amount`, `royalty`, `royalty_to`, `fee`, `rent_blocks`, `expires_block`. `royalty_to` is `null` when `royalty` is `0` |
 | `nft.sold` | buyer | `id`, `seller`, `price_hive`, `royalty`, `royalty_to`, `fee` |
 | `nft.rented` | buyer | as `nft.sold`, plus `until_block` |
 | `nft.pack_opened` | owner | `pack_id`, `pack_type`, `items` (`[type, id]`), one event per pack |

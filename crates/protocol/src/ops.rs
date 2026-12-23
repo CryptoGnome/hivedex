@@ -321,6 +321,19 @@ pub enum ProtocolOp {
         #[serde(default)]
         memo: Option<String>,
     },
+    /// Offer NFTs at `price_hive` each: for sale, or for rent when `rent_blocks` is set.
+    #[serde(rename = "nft.list")]
+    NftList {
+        symbol: Symbol,
+        ids: Vec<u64>,
+        #[serde(with = "u128_str")]
+        price_hive: u128,
+        expiry_block: u64,
+        #[serde(default)]
+        rent_blocks: Option<u64>,
+    },
+    #[serde(rename = "nft.unlist")]
+    NftUnlist { symbol: Symbol, ids: Vec<u64> },
 }
 
 /// Authenticated and parsed protocol operation extracted from a Hive `custom_json`.
@@ -445,6 +458,13 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
     Ok(Some(ParsedCustomJson { sender, op }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NftPayPart {
+    Seller,
+    Royalty,
+    Fee,
+}
+
 /// Deterministic memo actions triggered by native Hive L1 `HIVE` transfer ops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum L1MemoAction {
@@ -461,6 +481,10 @@ pub enum L1MemoAction {
     FillClaim { claim_id: u64 },
     /// `hivedex:fill_intent:<intent_id>` — direct L1 HIVE payment from designated solver to seller
     FillIntent { intent_id: u64 },
+    /// Reserve a listed NFT for its buyer or renter (SPEC.md section 5.3).
+    NftLock { symbol: Symbol, id: u64, price: u128, rent_blocks: Option<u64> },
+    /// One of the transfers that pay for a locked NFT (SPEC.md section 5.4).
+    NftPay { part: NftPayPart, symbol: Symbol, id: u64 },
 }
 
 /// Parse a Hive L1 transfer memo into a protocol trigger if it uses the `hivedex:` prefix.
@@ -536,6 +560,27 @@ pub fn parse_l1_memo(memo: &str) -> Option<L1MemoAction> {
             .parse::<u64>()
             .ok()
             .map(|intent_id| L1MemoAction::FillIntent { intent_id }),
+        ["nft_claim", sym, id, price] => Some(L1MemoAction::NftLock {
+            symbol: Symbol::parse(sym).ok()?,
+            id: id.parse().ok()?,
+            price: price.parse().ok()?,
+            rent_blocks: None,
+        }),
+        ["nft_rent", sym, id, price, blocks] => Some(L1MemoAction::NftLock {
+            symbol: Symbol::parse(sym).ok()?,
+            id: id.parse().ok()?,
+            price: price.parse().ok()?,
+            rent_blocks: Some(blocks.parse().ok()?),
+        }),
+        [part @ ("nft_fill" | "nft_royalty" | "nft_fee"), sym, id] => Some(L1MemoAction::NftPay {
+            part: match *part {
+                "nft_fill" => NftPayPart::Seller,
+                "nft_royalty" => NftPayPart::Royalty,
+                _ => NftPayPart::Fee,
+            },
+            symbol: Symbol::parse(sym).ok()?,
+            id: id.parse().ok()?,
+        }),
         _ => None,
     }
 }
@@ -550,6 +595,9 @@ pub fn parse_l1_memo_canonical(memo: &str) -> Option<L1MemoAction> {
         ["claim", _, _, _, _] => &[1, 2, 4],
         ["claim", ..] => &[1, 2],
         ["fill" | "fill_intent", _] => &[1],
+        ["nft_rent", ..] => &[2, 3, 4],
+        ["nft_claim", ..] => &[2, 3],
+        ["nft_fill" | "nft_royalty" | "nft_fee", ..] => &[2],
         _ => &[],
     };
     numeric

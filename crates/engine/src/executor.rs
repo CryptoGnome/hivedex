@@ -2334,7 +2334,7 @@ impl Engine {
                         }
                     },
                     HiveOperation::Transfer(tr) => {
-                        match execute_l1_transfer(&w, block.block_num, tr) {
+                        match execute_l1_transfer(&w, block.block_num, tr, &tx.operations) {
                             Ok(Some((kind, muts, settled_trade))) => {
                                 block_accounts.insert(tr.from.clone());
                                 block_accounts.insert(tr.to.clone());
@@ -3345,7 +3345,8 @@ fn record_market_trade(
     if trade.token_amount == 0 || trade.hive_amount == 0 {
         return Ok(());
     }
-    let prec = read_token_w(w, &trade.symbol)?.map(|t| t.precision).unwrap_or(3);
+    // A symbol that is not a token is an NFT collection, traded in whole NFTs.
+    let prec = read_token_w(w, &trade.symbol)?.map(|t| t.precision).unwrap_or(0);
     let tok_whole = (trade.token_amount as f64) / 10f64.powi(prec as i32);
     let hive_whole = (trade.hive_amount as f64) / 1_000.0;
     if !tok_whole.is_finite() || tok_whole <= 0.0 || !hive_whole.is_finite() || hive_whole <= 0.0 {
@@ -4788,7 +4789,9 @@ fn execute_protocol_op(
         | ProtocolOp::NftCloseMint { .. }
         | ProtocolOp::NftTransferIssuer { .. }
         | ProtocolOp::NftTransfer { .. }
-        | ProtocolOp::NftBurn { .. } => {
+        | ProtocolOp::NftBurn { .. }
+        | ProtocolOp::NftList { .. }
+        | ProtocolOp::NftUnlist { .. } => {
             let (changes, (kind, details)) = nft::execute(w, block_num, sender, &parsed.op)?;
             if let ProtocolOp::NftCreateCollection { symbol, .. } = &parsed.op {
                 m.reservations_del.insert(symbol.as_str().to_string());
@@ -5055,7 +5058,7 @@ fn append_non_consensus_event(
     Ok(ev_id)
 }
 
-/// Trace a `hivedex:fill:` / `hivedex:fill_intent:` L1 transfer that did not settle (wrong amount,
+/// Trace a `hivedex:fill:` / `hivedex:fill_intent:` / `hivedex:nft_*` L1 transfer that did not settle (wrong amount,
 /// asset, sender or recipient; unknown, filled or unsettleable claim/intent) as a `fill.unmatched`
 /// event. Like every `append_non_consensus_event` it bypasses `OpMutations`, so it never alters
 /// `state_root` or `checkpoint_root` and needs no activation gate. Returns `None` for non-fill memos;
@@ -5069,9 +5072,17 @@ fn record_unmatched_fill(
     reason: &str,
     events_in_block: &mut usize,
 ) -> Result<Option<Vec<u64>>, EngineError> {
+    let mut nft_symbol = None;
     let (target_key, target_id) = match parse_l1_memo(&tr.memo) {
         Some(L1MemoAction::FillClaim { claim_id }) => ("claim_id", claim_id),
         Some(L1MemoAction::FillIntent { intent_id }) => ("intent_id", intent_id),
+        Some(
+            L1MemoAction::NftLock { symbol, id, .. }
+            | L1MemoAction::NftPay { part: NftPayPart::Seller, symbol, id },
+        ) if block_num >= NFT_ACTIVATION_BLOCK => {
+            nft_symbol = Some(symbol);
+            ("id", id)
+        }
         _ => return Ok(None),
     };
     if *events_in_block >= MAX_L1_EXPLORER_EVENTS_PER_BLOCK {
@@ -5092,6 +5103,9 @@ fn record_unmatched_fill(
         "reason": reason,
     });
     details[target_key] = serde_json::json!(target_id);
+    if let Some(symbol) = nft_symbol {
+        details["symbol"] = serde_json::json!(symbol);
+    }
     let ev_id = append_non_consensus_event(
         w,
         block_num,
@@ -5112,6 +5126,7 @@ fn execute_l1_transfer(
     w: &WriteTransaction,
     block_num: u64,
     tr: &L1TransferOp,
+    tx_ops: &[HiveOperation],
 ) -> Result<Option<(String, OpMutations, Option<SettledTrade>)>, EngineError> {
     // HiveDEX settles strictly in native L1 HIVE.
     if tr.asset != L1Asset::Hive {
@@ -5578,6 +5593,30 @@ fn execute_l1_transfer(
             };
             Ok(Some(("l1.fill_intent".into(), m, Some(trade))))
         }
+
+        L1MemoAction::NftLock { .. } | L1MemoAction::NftPay { .. } if block_num < NFT_ACTIVATION_BLOCK => Ok(None),
+
+        L1MemoAction::NftLock { symbol, id, price, rent_blocks } => {
+            let (changes, (kind, details)) = nft::execute_lock(w, block_num, tr, &symbol, id, price, rent_blocks)?;
+            m.nft = Some(changes);
+            m.events.push((kind.into(), tr.from.clone(), details));
+            Ok(Some(("l1.nft_lock".into(), m, None)))
+        }
+
+        L1MemoAction::NftPay { part: NftPayPart::Seller, symbol, id } => {
+            let (changes, (kind, details), sale_price) = nft::execute_fill(w, block_num, tr, tx_ops, &symbol, id)?;
+            m.nft = Some(changes);
+            m.events.push((kind.into(), tr.from.clone(), details));
+            let trade = sale_price.map(|hive_amount| SettledTrade {
+                symbol: symbol.as_str().to_string(),
+                token_amount: 1,
+                hive_amount,
+            });
+            Ok(Some(("l1.nft_fill".into(), m, trade)))
+        }
+
+        // Checked by the seller's transfer in the same transaction; does nothing alone.
+        L1MemoAction::NftPay { .. } => Ok(None),
     }
 }
 
@@ -6376,6 +6415,8 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::NftTransferIssuer { .. } => "nft.transfer_issuer",
         ProtocolOp::NftTransfer { .. } => "nft.transfer",
         ProtocolOp::NftBurn { .. } => "nft.burn",
+        ProtocolOp::NftList { .. } => "nft.list",
+        ProtocolOp::NftUnlist { .. } => "nft.unlist",
     }
 }
 

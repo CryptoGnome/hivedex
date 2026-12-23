@@ -54,12 +54,41 @@ fn read_nft(w: &WriteTransaction, symbol: &str, id: u64) -> Result<NftRecord, En
     decode(w.open_table(NFTS)?.get((symbol, id))?)?.ok_or_else(|| rejected("NFT not found"))
 }
 
-fn read_owned(w: &WriteTransaction, symbol: &str, id: u64, sender: &str) -> Result<NftRecord, EngineError> {
+/// The sender's NFT, if no buyer or renter holds it. Its old lock and rental are dropped, so any owner
+/// op that saves the result also ends the chance of a late payment.
+fn read_owned(
+    w: &WriteTransaction,
+    block_num: u64,
+    symbol: &str,
+    id: u64,
+    sender: &str,
+) -> Result<NftRecord, EngineError> {
     let nft = read_nft(w, symbol, id)?;
     if nft.owner != sender {
         return Err(rejected("only the owner can do this"));
     }
-    Ok(nft)
+    if nft.active_lock(block_num).is_some() {
+        return Err(rejected("a buyer is paying for this NFT"));
+    }
+    if nft.active_rental(block_num).is_some() {
+        return Err(rejected("NFT is rented out"));
+    }
+    Ok(NftRecord { lock: None, rental: None, ..nft })
+}
+
+/// [`read_owned`], and not listed either: what moving or destroying an NFT needs.
+fn read_free(
+    w: &WriteTransaction,
+    block_num: u64,
+    symbol: &str,
+    id: u64,
+    sender: &str,
+) -> Result<NftRecord, EngineError> {
+    let nft = read_owned(w, block_num, symbol, id, sender)?;
+    if nft.open_listing(block_num).is_some() {
+        return Err(rejected("NFT is listed"));
+    }
+    Ok(NftRecord { listing: None, ..nft })
 }
 
 /// The op's target collection plus the sender's role in it.
@@ -189,6 +218,9 @@ pub(crate) fn execute(
                     type_id: item.type_id,
                     props: item.props.clone(),
                     minted_block: block_num,
+                    listing: None,
+                    lock: None,
+                    rental: None,
                 }));
                 minted.push((item.to.as_str(), item.type_id, id));
                 *recipients.entry(item.to.as_str()).or_default() += 1;
@@ -205,6 +237,9 @@ pub(crate) fn execute(
             }
             for item in items {
                 let nft = read_nft(w, symbol.as_str(), item.id)?;
+                if nft.active_lock(block_num).is_some() {
+                    return Err(rejected("a buyer is paying for this NFT"));
+                }
                 m.nfts.insert(item.id, Some(NftRecord { props: item.props.clone(), ..nft }));
             }
             let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
@@ -251,7 +286,7 @@ pub(crate) fn execute(
                 return Err(rejected("cannot transfer to yourself or @null (use nft.burn)"));
             }
             for id in ids {
-                let nft = read_owned(w, symbol.as_str(), *id, sender)?;
+                let nft = read_free(w, block_num, symbol.as_str(), *id, sender)?;
                 m.nfts.insert(*id, Some(NftRecord { owner: to.as_str().to_string(), ..nft }));
             }
             (symbol, ("nft.transferred", serde_json::json!({ "to": to, "ids": ids, "memo": memo })))
@@ -260,7 +295,7 @@ pub(crate) fn execute(
         ProtocolOp::NftBurn { symbol, ids, memo } => {
             let mut col = Target::read(w, symbol, sender)?.col;
             for id in ids {
-                read_owned(w, symbol.as_str(), *id, sender)?;
+                read_free(w, block_num, symbol.as_str(), *id, sender)?;
                 m.nfts.insert(*id, None);
                 col.used = col.used.checked_sub(1).ok_or(ProtocolError::Overflow)?;
             }
@@ -268,13 +303,163 @@ pub(crate) fn execute(
             (symbol, ("nft.burned", serde_json::json!({ "ids": ids, "memo": memo })))
         }
 
+        ProtocolOp::NftList { symbol, ids, price_hive, expiry_block, rent_blocks } => {
+            let ttl = expiry_block.saturating_sub(block_num);
+            if !(MIN_ORDER_TTL_BLOCKS..=MAX_ORDER_TTL_BLOCKS).contains(&ttl) {
+                return Err(rejected("listing expiry must be 60..=864000 blocks ahead"));
+            }
+            for id in ids {
+                let mut nft = read_owned(w, block_num, symbol.as_str(), *id, sender)?;
+                nft.listing = Some(NftListing {
+                    price_hive: *price_hive,
+                    expiry_block: *expiry_block,
+                    rent_blocks: *rent_blocks,
+                });
+                m.nfts.insert(*id, Some(nft));
+            }
+            let details = serde_json::json!({
+                "ids": ids, "price_hive": price_hive.to_string(), "expiry_block": expiry_block, "rent_blocks": rent_blocks,
+            });
+            (symbol, ("nft.listed", details))
+        }
+
+        ProtocolOp::NftUnlist { symbol, ids } => {
+            for id in ids {
+                let mut nft = read_owned(w, block_num, symbol.as_str(), *id, sender)?;
+                if nft.listing.take().is_none() {
+                    return Err(rejected("NFT is not listed"));
+                }
+                m.nfts.insert(*id, Some(nft));
+            }
+            (symbol, ("nft.unlisted", serde_json::json!({ "ids": ids })))
+        }
+
         _ => return Err(rejected("not an NFT op")),
     };
+    Ok(finish(symbol, m, event))
+}
 
+fn finish(symbol: &Symbol, mut m: NftMutations, (kind, mut details): NftEvent) -> (NftMutations, NftEvent) {
     m.symbol = symbol.as_str().to_string();
-    let (kind, mut details) = event;
     details["symbol"] = serde_json::json!(symbol);
-    Ok((m, (kind, details)))
+    (m, (kind, details))
+}
+
+/// A lock-fee transfer: reserve a listed NFT for the payer and fix every amount they must pay.
+pub(crate) fn execute_lock(
+    w: &WriteTransaction,
+    block_num: u64,
+    tr: &L1TransferOp,
+    symbol: &Symbol,
+    id: u64,
+    price: u128,
+    rent_blocks: Option<u64>,
+) -> Result<(NftMutations, NftEvent), EngineError> {
+    if tr.to != CLAIM_FEE_ACCOUNT {
+        return Err(rejected("lock fee must be sent to @hive-swap-fees"));
+    }
+    let mut nft = read_nft(w, symbol.as_str(), id)?;
+    let listing = nft.open_listing(block_num).ok_or_else(|| rejected("NFT is not listed"))?;
+    if listing.price_hive != price || listing.rent_blocks != rent_blocks {
+        return Err(rejected("listing has a different price or terms"));
+    }
+    if listing.expiry_block < block_num.saturating_add(MIN_CLAIM_REMAINING_ORDER_BLOCKS) {
+        return Err(rejected("listing too close to expiry to lock"));
+    }
+    if nft.active_lock(block_num).is_some() {
+        return Err(rejected("another buyer is paying for this NFT"));
+    }
+    if tr.from == nft.owner || tr.from == CLAIM_FEE_ACCOUNT {
+        return Err(rejected("this account cannot buy or rent this NFT"));
+    }
+    if tr.amount_raw < required_claim_burn_for_block(price, block_num)? {
+        return Err(rejected("insufficient HIVE lock fee"));
+    }
+
+    let col = read_collection_w(w, symbol.as_str())?.ok_or_else(|| rejected("collection not found"))?;
+    let fee = compute_bps_ceil(price, NFT_SALE_FEE_BPS)?;
+    let no_royalty = [tr.from.as_str(), nft.owner.as_str(), NULL_ACCOUNT].contains(&col.issuer.as_str());
+    let royalty = if no_royalty { 0 } else { compute_bps_floor(price, col.royalty_bps)? };
+    let lock = NftLock {
+        buyer: tr.from.clone(),
+        expires_block: block_num.saturating_add(CLAIM_WINDOW_BLOCKS),
+        seller_amount: price.checked_sub(fee + royalty).ok_or(ProtocolError::Overflow)?,
+        royalty,
+        royalty_to: (royalty > 0).then_some(col.issuer),
+        fee,
+    };
+    let details = serde_json::json!({
+        "id": id,
+        "seller": nft.owner,
+        "price_hive": price.to_string(),
+        "seller_amount": lock.seller_amount.to_string(),
+        "royalty": lock.royalty.to_string(),
+        "royalty_to": lock.royalty_to,
+        "fee": lock.fee.to_string(),
+        "rent_blocks": rent_blocks,
+        "expires_block": lock.expires_block,
+    });
+    nft.lock = Some(lock);
+    let mut m = NftMutations::default();
+    m.nfts.insert(id, Some(nft));
+    Ok(finish(symbol, m, ("nft.locked", details)))
+}
+
+/// The seller's part of a payment: deliver the NFT if `tx_ops`, the operations of the same Hive
+/// transaction, also hold the fee and any royalty. Also returns the price if this was a sale.
+pub(crate) fn execute_fill(
+    w: &WriteTransaction,
+    block_num: u64,
+    tr: &L1TransferOp,
+    tx_ops: &[HiveOperation],
+    symbol: &Symbol,
+    id: u64,
+) -> Result<(NftMutations, NftEvent, Option<u128>), EngineError> {
+    let mut nft = read_nft(w, symbol.as_str(), id)?;
+    let still_listed = nft.open_listing(block_num).is_some();
+    let in_time = nft.active_lock(block_num).is_some();
+    let lock = nft.lock.take().filter(|l| l.buyer == tr.from).ok_or_else(|| rejected("NFT is not locked by the payer"))?;
+    let listing = nft.listing.take().filter(|_| in_time || still_listed).ok_or_else(|| rejected("lock and listing expired"))?;
+    if tr.to != nft.owner || tr.amount_raw < lock.seller_amount {
+        return Err(rejected("wrong seller or amount"));
+    }
+    let paid = |part: NftPayPart, to: &str, amount: u128| {
+        let want = L1MemoAction::NftPay { part, symbol: symbol.clone(), id };
+        tx_ops.iter().any(|op| {
+            matches!(op, HiveOperation::Transfer(t)
+                if t.asset == L1Asset::Hive && t.from == tr.from && t.to == to && t.amount_raw >= amount
+                    && parse_l1_memo_canonical(&t.memo).as_ref() == Some(&want))
+        })
+    };
+    if !paid(NftPayPart::Fee, CLAIM_FEE_ACCOUNT, lock.fee) {
+        return Err(rejected("protocol fee missing from the transaction"));
+    }
+    if lock.royalty_to.as_deref().is_some_and(|to| !paid(NftPayPart::Royalty, to, lock.royalty)) {
+        return Err(rejected("royalty missing from the transaction"));
+    }
+
+    let mut details = serde_json::json!({
+        "id": id,
+        "seller": nft.owner,
+        "price_hive": listing.price_hive.to_string(),
+        "royalty": lock.royalty.to_string(),
+        "royalty_to": lock.royalty_to,
+        "fee": lock.fee.to_string(),
+    });
+    let (kind, sale_price) = if let Some(blocks) = listing.rent_blocks {
+        let until_block = block_num.saturating_add(blocks);
+        details["until_block"] = serde_json::json!(until_block);
+        nft.rental = Some(NftRental { renter: lock.buyer, until_block });
+        ("nft.rented", None)
+    } else {
+        nft.owner = lock.buyer;
+        nft.rental = None;
+        ("nft.sold", Some(listing.price_hive))
+    };
+    let mut m = NftMutations::default();
+    m.nfts.insert(id, Some(nft));
+    let (m, event) = finish(symbol, m, (kind, details));
+    Ok((m, event, sale_price))
 }
 
 /// Write an op's changes.
