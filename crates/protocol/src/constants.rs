@@ -287,6 +287,12 @@ pub const NFT_SALE_FEE_BPS: u16 = 100;
 pub const MIN_NFT_RENT_BLOCKS: u64 = 28_800;
 pub const MAX_NFT_RENT_BLOCKS: u64 = 2_592_000;
 
+/// Items in one pack, entries in its table, weight of one entry, and packs per `nft.open` op.
+pub const MAX_NFT_PACK_ITEMS: u64 = 10;
+pub const MAX_NFT_PACK_TABLE: usize = 100;
+pub const MAX_NFT_PACK_WEIGHT: u64 = 1_000_000;
+pub const MAX_NFT_PACKS_PER_OP: usize = 10;
+
 /// Entries per `nft.add_types`, `nft.mint`, and `nft.set_props`, `nft.transfer`, `nft.burn`,
 /// `nft.list` and `nft.unlist` op.
 pub const MAX_NFT_TYPES_PER_OP: usize = 20;

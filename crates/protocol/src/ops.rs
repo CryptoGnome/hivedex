@@ -334,6 +334,18 @@ pub enum ProtocolOp {
     },
     #[serde(rename = "nft.unlist")]
     NftUnlist { symbol: Symbol, ids: Vec<u64> },
+    /// Turn a type into a pack of `items` NFTs drawn from `table` (`[type, weight]`).
+    #[serde(rename = "nft.set_pack")]
+    NftSetPack {
+        symbol: Symbol,
+        #[serde(rename = "type")]
+        type_id: u64,
+        items: u64,
+        table: Vec<(u64, u64)>,
+    },
+    /// Burn packs and mint their contents to the owner.
+    #[serde(rename = "nft.open")]
+    NftOpen { symbol: Symbol, ids: Vec<u64> },
 }
 
 /// Authenticated and parsed protocol operation extracted from a Hive `custom_json`.

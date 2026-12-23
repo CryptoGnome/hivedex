@@ -112,12 +112,12 @@ fn validate_len(len: usize, max: usize) -> Result<(), ProtocolError> {
     }
 }
 
-/// `1..=MAX_NFTS_PER_OP` distinct ids.
-fn validate_ids(ids: impl ExactSizeIterator<Item = u64>) -> Result<(), ProtocolError> {
+/// `1..=max` distinct ids.
+fn validate_ids(ids: impl ExactSizeIterator<Item = u64>, max: usize) -> Result<(), ProtocolError> {
     let len = ids.len();
-    validate_len(len, MAX_NFTS_PER_OP)?;
+    validate_len(len, max)?;
     if ids.collect::<BTreeSet<_>>().len() != len {
-        return Err(ProtocolError::InvalidPayload("duplicate NFT id"));
+        return Err(ProtocolError::InvalidPayload("duplicate id"));
     }
     Ok(())
 }
@@ -139,6 +139,8 @@ impl ProtocolOp {
                 | Self::NftBurn { .. }
                 | Self::NftList { .. }
                 | Self::NftUnlist { .. }
+                | Self::NftSetPack { .. }
+                | Self::NftOpen { .. }
         )
     }
 
@@ -178,17 +180,17 @@ impl ProtocolOp {
                 Ok(())
             }
             Self::NftSetProps { items, .. } => {
-                validate_ids(items.iter().map(|i| i.id))?;
+                validate_ids(items.iter().map(|i| i.id), MAX_NFTS_PER_OP)?;
                 items.iter().try_for_each(|i| validate_text(&i.props, MAX_NFT_PROPS_BYTES))
             }
             Self::NftSetMinters { minters, .. } => validate_minters(minters),
             Self::NftSetMeta { metadata, .. } => validate_metadata(metadata),
             Self::NftTransfer { ids, memo, .. } | Self::NftBurn { ids, memo, .. } => {
-                validate_ids(ids.iter().copied())?;
+                validate_ids(ids.iter().copied(), MAX_NFTS_PER_OP)?;
                 validate_opt_memo(memo)
             }
             Self::NftList { ids, price_hive, rent_blocks, .. } => {
-                validate_ids(ids.iter().copied())?;
+                validate_ids(ids.iter().copied(), MAX_NFTS_PER_OP)?;
                 if !(MIN_ORDER_HIVE_V2_RAW..=MAX_NFT_PRICE_RAW).contains(price_hive)
                     || rent_blocks.is_some_and(|b| !(MIN_NFT_RENT_BLOCKS..=MAX_NFT_RENT_BLOCKS).contains(&b))
                 {
@@ -196,7 +198,17 @@ impl ProtocolOp {
                 }
                 Ok(())
             }
-            Self::NftUnlist { ids, .. } => validate_ids(ids.iter().copied()),
+            Self::NftUnlist { ids, .. } => validate_ids(ids.iter().copied(), MAX_NFTS_PER_OP),
+            Self::NftSetPack { items, table, .. } => {
+                validate_ids(table.iter().map(|(t, _)| *t), MAX_NFT_PACK_TABLE)?;
+                if !(1..=MAX_NFT_PACK_ITEMS).contains(items)
+                    || table.iter().any(|(_, weight)| !(1..=MAX_NFT_PACK_WEIGHT).contains(weight))
+                {
+                    return Err(ProtocolError::InvalidPayload("pack items or weight out of range"));
+                }
+                Ok(())
+            }
+            Self::NftOpen { ids, .. } => validate_ids(ids.iter().copied(), MAX_NFT_PACKS_PER_OP),
             _ => Ok(()),
         }
     }

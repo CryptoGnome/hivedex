@@ -7,10 +7,11 @@ use std::collections::BTreeMap;
 
 use hivedex_protocol::*;
 use redb::{ReadableTable, WriteTransaction};
+use ruint::aliases::U256;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::executor::{read_reservation_w, read_token_w, EngineError};
+use crate::executor::{hash_framed, read_reservation_w, read_token_w, EngineError};
 use crate::state::*;
 use crate::store::*;
 
@@ -124,13 +125,42 @@ fn names(accounts: &[AccountName]) -> Vec<String> {
     accounts.iter().map(|a| a.as_str().to_string()).collect()
 }
 
+impl NftMutations {
+    /// A type as this op has left it so far, taken out of the pending changes if it is there.
+    fn take_type(&mut self, w: &WriteTransaction, symbol: &str, type_id: u64) -> Result<NftTypeRecord, EngineError> {
+        match self.types.remove(&type_id) {
+            Some(staged) => Ok(staged),
+            None => read_type(w, symbol, type_id),
+        }
+    }
+}
+
+/// Which table entry draw `i` of a pack picks (SPEC.md section 5.6). `live` holds the `(type, weight)`
+/// entries that still have copies left; `None` only if it is empty.
+fn draw(block_id: &[u8], symbol: &str, pack_id: u64, i: u64, live: &[(u64, u64)]) -> Option<u64> {
+    let mut h = blake3::Hasher::new();
+    for field in [b"hivedex:nft-pack:v1", block_id, symbol.as_bytes(), &pack_id.to_be_bytes(), &i.to_be_bytes()] {
+        hash_framed(&mut h, field);
+    }
+    let total: u64 = live.iter().map(|(_, weight)| weight).sum();
+    let n = U256::from_be_bytes(*h.finalize().as_bytes()).checked_rem(U256::from(total))?;
+    let mut cumulative = 0;
+    live.iter()
+        .find(|(_, weight)| {
+            cumulative += weight;
+            n < U256::from(cumulative)
+        })
+        .map(|(type_id, _)| *type_id)
+}
+
 /// Execute an op for which [`ProtocolOp::is_nft`] is true.
 pub(crate) fn execute(
     w: &WriteTransaction,
     block_num: u64,
+    block_id: &str,
     sender: &str,
     op: &ProtocolOp,
-) -> Result<(NftMutations, NftEvent), EngineError> {
+) -> Result<(NftMutations, Vec<NftEvent>), EngineError> {
     let mut m = NftMutations::default();
     let (symbol, event) = match op {
         ProtocolOp::NftCreateCollection { symbol, capacity, royalty_bps, mutable_props, metadata, minters } => {
@@ -179,6 +209,8 @@ pub(crate) fn execute(
                     metadata_uri: t.metadata_uri.clone(),
                     max_supply: t.max_supply,
                     minted: 0,
+                    in_pack: false,
+                    pack: None,
                 });
             }
             if col.last_type > col.capacity.min(MAX_NFT_TYPES) {
@@ -199,18 +231,18 @@ pub(crate) fn execute(
                     Some(id) => id,
                     None => col.last_id.checked_add(1).ok_or(ProtocolError::Overflow)?,
                 };
-                let mut ty = match m.types.remove(&item.type_id) {
-                    Some(staged) => staged,
-                    None => read_type(w, symbol.as_str(), item.type_id)?,
-                };
-                if ty.max_supply.is_some_and(|max| ty.minted >= max) {
+                let mut ty = m.take_type(w, symbol.as_str(), item.type_id)?;
+                if ty.in_pack && ty.max_supply.is_some() {
+                    return Err(rejected("limited type in a pack table comes only from packs"));
+                }
+                if ty.sold_out() {
                     return Err(rejected("edition is sold out"));
                 }
-                if col.used >= col.capacity {
+                ty.minted += 1;
+                col.used += ty.units();
+                if col.used > col.capacity {
                     return Err(rejected("collection is full"));
                 }
-                ty.minted += 1;
-                col.used += 1;
                 col.last_id = id;
                 m.types.insert(item.type_id, ty);
                 m.nfts.insert(id, Some(NftRecord {
@@ -295,9 +327,10 @@ pub(crate) fn execute(
         ProtocolOp::NftBurn { symbol, ids, memo } => {
             let mut col = Target::read(w, symbol, sender)?.col;
             for id in ids {
-                read_free(w, block_num, symbol.as_str(), *id, sender)?;
+                let nft = read_free(w, block_num, symbol.as_str(), *id, sender)?;
+                let units = read_type(w, symbol.as_str(), nft.type_id)?.units();
                 m.nfts.insert(*id, None);
-                col.used = col.used.checked_sub(1).ok_or(ProtocolError::Overflow)?;
+                col.used = col.used.checked_sub(units).ok_or(ProtocolError::Overflow)?;
             }
             m.collection = Some(col);
             (symbol, ("nft.burned", serde_json::json!({ "ids": ids, "memo": memo })))
@@ -310,6 +343,9 @@ pub(crate) fn execute(
             }
             for id in ids {
                 let mut nft = read_owned(w, block_num, symbol.as_str(), *id, sender)?;
+                if rent_blocks.is_some() && read_type(w, symbol.as_str(), nft.type_id)?.pack.is_some() {
+                    return Err(rejected("a pack cannot be rented out"));
+                }
                 nft.listing = Some(NftListing {
                     price_hive: *price_hive,
                     expiry_block: *expiry_block,
@@ -334,9 +370,79 @@ pub(crate) fn execute(
             (symbol, ("nft.unlisted", serde_json::json!({ "ids": ids })))
         }
 
+        ProtocolOp::NftSetPack { symbol, type_id, items, table } => {
+            let col = Target::read(w, symbol, sender)?.issuer_only()?;
+            require_open_mint(&col)?;
+            let mut pack_type = read_type(w, symbol.as_str(), *type_id)?;
+            if pack_type.pack.is_some() || pack_type.in_pack || pack_type.minted > 0 {
+                return Err(rejected("type is already a pack, in a pack table, or minted"));
+            }
+            let mut always_available = false;
+            for (id, _) in table {
+                let mut ty = read_type(w, symbol.as_str(), *id)?;
+                if ty.pack.is_some() || id == type_id {
+                    return Err(rejected("a pack cannot contain packs"));
+                }
+                always_available |= ty.max_supply.is_none();
+                ty.in_pack = true;
+                m.types.insert(*id, ty);
+            }
+            if !always_available {
+                return Err(rejected("a pack needs at least one type without max_supply"));
+            }
+            pack_type.pack = Some(NftPack { items: *items, table: table.clone() });
+            m.types.insert(*type_id, pack_type);
+            (symbol, ("nft.pack_set", serde_json::json!({ "type": type_id, "items": items })))
+        }
+
+        ProtocolOp::NftOpen { symbol, ids } => {
+            let mut col = Target::read(w, symbol, sender)?.col;
+            let block_id = hex::decode(block_id).map_err(|_| rejected("block id is not hex"))?;
+            let mut events = Vec::with_capacity(ids.len());
+            for pack_id in ids {
+                let nft = read_free(w, block_num, symbol.as_str(), *pack_id, sender)?;
+                let pack = read_type(w, symbol.as_str(), nft.type_id)?.pack.ok_or_else(|| rejected("NFT is not a pack"))?;
+                m.nfts.insert(*pack_id, None);
+                for (id, _) in &pack.table {
+                    let ty = m.take_type(w, symbol.as_str(), *id)?;
+                    m.types.insert(*id, ty);
+                }
+                let mut items = Vec::new();
+                for i in 0..pack.items {
+                    let live: Vec<_> =
+                        pack.table.iter().copied().filter(|(id, _)| m.types.get(id).is_some_and(|t| !t.sold_out())).collect();
+                    let type_id = draw(&block_id, symbol.as_str(), *pack_id, i, &live).ok_or_else(|| rejected("pack is empty"))?;
+                    let mut ty = m.take_type(w, symbol.as_str(), type_id)?;
+                    ty.minted += 1;
+                    m.types.insert(type_id, ty);
+                    // `used` stays the same: the pack held one unit for each of its items.
+                    col.last_id = col.last_id.checked_add(1).ok_or(ProtocolError::Overflow)?;
+                    m.nfts.insert(col.last_id, Some(NftRecord {
+                        owner: sender.to_string(),
+                        type_id,
+                        props: String::new(),
+                        minted_block: block_num,
+                        listing: None,
+                        lock: None,
+                        rental: None,
+                    }));
+                    items.push((type_id, col.last_id));
+                }
+                events.push(("nft.pack_opened", serde_json::json!({
+                    "symbol": symbol, "pack_id": pack_id, "pack_type": nft.type_id, "items": items,
+                })));
+            }
+            m.symbol = symbol.as_str().to_string();
+            m.collection = Some(col);
+            // Types a pack could have given but did not are unchanged.
+            m.types.retain(|id, ty| read_type(w, symbol.as_str(), *id).map_or(true, |old| old != *ty));
+            return Ok((m, events));
+        }
+
         _ => return Err(rejected("not an NFT op")),
     };
-    Ok(finish(symbol, m, event))
+    let (m, event) = finish(symbol, m, event);
+    Ok((m, vec![event]))
 }
 
 fn finish(symbol: &Symbol, mut m: NftMutations, (kind, mut details): NftEvent) -> (NftMutations, NftEvent) {

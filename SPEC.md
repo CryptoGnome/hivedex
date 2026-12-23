@@ -116,7 +116,7 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 ### 5.1 Records & Limits
 
 - **Collection:** `symbol`, `issuer`, `metadata`, `capacity`, `royalty_bps`, `mutable_props`, `minters`, `mint_closed`, `created_block`, `last_meta_block`, and the counters `used`, `last_id`, `last_type`. `symbol`, `capacity`, `royalty_bps` and `mutable_props` never change.
-- **Type** (what an item is): `type` (numbered `1, 2, 3...` in the order added), `name`, `image`, `rarity`, `metadata_uri`, `max_supply` (optional edition size), `minted`, `pack_only`, and an optional pack table. Nobody can edit or delete a type.
+- **Type** (what an item is): `type` (numbered `1, 2, 3...` in the order added), `name`, `image`, `rarity`, `metadata_uri`, `max_supply` (optional edition size), `minted`, `in_pack` (it is in some pack's table), and an optional pack table. Nobody can edit or delete a type.
 - **NFT** (one copy): `id`, `owner`, `type`, `props`, `minted_block`, and at most one each of `listing`, `lock` and `rental`.
 - **Capacity** is how many NFTs may exist **at the same time**, not how many can ever be minted. An NFT uses `1` unit. A pack uses as many units as it has `items`, from mint until it is opened, so opening can never fail for lack of room. Burning frees units. `used <= capacity` always holds.
 - **Edition size** (`max_supply` of a type) is how many copies can **ever** be minted. Burning does not free it.
@@ -134,7 +134,7 @@ Every op needs exactly 1 Active authority. Ids, types and block counts are JSON 
 | `nft.create_collection` | Reserver | `symbol`, `capacity`, `royalty_bps` (`0..=1_000`), `mutable_props`, `metadata`, optional `minters`. Consumes the sender's active reservation (§3.1). `1 <= capacity <= min(100_000, 10_000 * floor(paid_hive / 50.000 HIVE))`. The symbol must not be a token or a collection. |
 | `nft.add_types` | Issuer | `symbol`, `types`: `1..=20` of `{name, image, rarity?, metadata_uri?, max_supply?}`. At most `min(capacity, 10_000)` types per collection. `max_supply`, if set, is `>= 1`. Rejected once minting is closed. |
 | `nft.set_pack` | Issuer | `symbol`, `type`, `items` (`1..=10`), `table`: `1..=100` of `[type, weight]` (§5.6). |
-| `nft.mint` | Issuer or minter | `symbol`, `items`: `1..=100` of `{to, type, id?, props?}`, processed in order. `to != @null`. Must fit `capacity` and each type's `max_supply`. Rejected for a `pack_only` type or once minting is closed. |
+| `nft.mint` | Issuer or minter | `symbol`, `items`: `1..=100` of `{to, type, id?, props?}`, processed in order. `to != @null`. Must fit `capacity` and each type's `max_supply`. Rejected for a pack-only type (§5.6) or once minting is closed. |
 | `nft.set_props` | Issuer or minter | `symbol`, `items`: `1..=50` of `{id, props}`. Only if `mutable_props`. Rejected if any NFT has an active lock; allowed while listed or rented. |
 | `nft.set_minters` | Issuer | `symbol`, `minters`: `0..=10` distinct accounts, not `@null`. Replaces the list. |
 | `nft.set_meta` | Issuer | `symbol`, `metadata`. At most once per `100` blocks. |
@@ -197,7 +197,7 @@ The buyer sends these in **one Hive transaction**, all in HIVE. Hive applies all
 ### 5.6 Packs
 
 - **`nft.set_pack`** turns a type into a pack, once, before any copy is minted. Every type in `table` must exist, appear once, and not be a pack; a type already in a table cannot become a pack. `weight` is `1..=1_000_000`. At least one type in the table must have no `max_supply`, so there is always something to draw.
-- **`pack_only`:** a type with a `max_supply` that appears in a pack table can no longer be minted directly. This stops an issuer minting out the rare copies that pack buyers were promised a chance at.
+- **Pack-only types:** a type with a `max_supply` that appears in a pack table can no longer be minted directly. This stops an issuer minting out the rare copies that pack buyers were promised a chance at.
 - **`nft.open`** burns the pack and mints its contents to the owner in the same op. There is no second step. Several packs in one op are opened one after another, each seeing the copies used by those before it.
 - **Contents:** for each item `i = 0..items`:
   1. Take the table entries, in table order, whose type still has copies left.

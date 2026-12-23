@@ -997,10 +997,11 @@ fn pack_contents_match_the_published_formula() {
     let mut left = BTreeMap::from([(2, 2)]);
     for group in packs.chunks(3) {
         let b = s.next;
+        let varied = left[&2] > 0; // once both limited copies are gone, every draw is type 1
         s.ok("alice", open(group));
         let want: Vec<_> = group.iter().map(|p| (*p, expected_draw(b, *p, 5, &[(1, 3), (2, 1)], &mut left))).collect();
         assert_eq!(opened(&s, b), want);
-        assert_ne!(want[0].1, want[1].1, "packs in one op must not share a result (pick other ids if this is chance)");
+        assert!(!varied || want[0].1 != want[1].1, "packs in one op must not share a result (pick other ids if this is chance)");
     }
     assert_eq!(left[&2], 0, "30 draws should have used both limited copies");
 }

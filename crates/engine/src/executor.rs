@@ -2277,7 +2277,7 @@ impl Engine {
                                 }
                                 continue;
                             }
-                            match execute_protocol_op(&w, block.block_num, &parsed) {
+                            match execute_protocol_op(&w, block.block_num, &block.block_id, &parsed) {
                                 Ok(muts) => {
                                     for ev in &muts.events {
                                         block_event_kinds.insert(ev.0.clone());
@@ -3444,6 +3444,7 @@ fn record_market_trade(
 fn execute_protocol_op(
     w: &WriteTransaction,
     block_num: u64,
+    block_id: &str,
     parsed: &ParsedCustomJson,
 ) -> Result<OpMutations, EngineError> {
     let mut m = OpMutations::default();
@@ -4791,13 +4792,17 @@ fn execute_protocol_op(
         | ProtocolOp::NftTransfer { .. }
         | ProtocolOp::NftBurn { .. }
         | ProtocolOp::NftList { .. }
-        | ProtocolOp::NftUnlist { .. } => {
-            let (changes, (kind, details)) = nft::execute(w, block_num, sender, &parsed.op)?;
+        | ProtocolOp::NftUnlist { .. }
+        | ProtocolOp::NftSetPack { .. }
+        | ProtocolOp::NftOpen { .. } => {
+            let (changes, events) = nft::execute(w, block_num, block_id, sender, &parsed.op)?;
             if let ProtocolOp::NftCreateCollection { symbol, .. } = &parsed.op {
                 m.reservations_del.insert(symbol.as_str().to_string());
             }
             m.nft = Some(changes);
-            m.events.push((kind.into(), sender.to_string(), details));
+            for (kind, details) in events {
+                m.events.push((kind.into(), sender.to_string(), details));
+            }
         }
     }
 
@@ -5926,7 +5931,7 @@ fn apply_mutations(
     Ok(event_ids)
 }
 
-trait HashSink {
+pub(crate) trait HashSink {
     fn update(&mut self, data: &[u8]);
 }
 
@@ -5950,7 +5955,7 @@ impl HashSink for CheckpointHashers {
     }
 }
 
-fn hash_framed(h: &mut impl HashSink, data: &[u8]) {
+pub(crate) fn hash_framed(h: &mut impl HashSink, data: &[u8]) {
     h.update(&(data.len() as u64).to_be_bytes());
     h.update(data);
 }
@@ -6417,6 +6422,8 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::NftBurn { .. } => "nft.burn",
         ProtocolOp::NftList { .. } => "nft.list",
         ProtocolOp::NftUnlist { .. } => "nft.unlist",
+        ProtocolOp::NftSetPack { .. } => "nft.set_pack",
+        ProtocolOp::NftOpen { .. } => "nft.open",
     }
 }
 

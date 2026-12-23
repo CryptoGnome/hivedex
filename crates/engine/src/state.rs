@@ -519,6 +519,28 @@ pub struct NftTypeRecord {
     pub max_supply: Option<u64>,
     /// Copies ever minted; burning does not lower it.
     pub minted: u64,
+    /// Listed in some pack's table. With a `max_supply`, copies then come only from packs.
+    pub in_pack: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack: Option<NftPack>,
+}
+
+impl NftTypeRecord {
+    /// Capacity one copy uses: a pack holds the room its contents will need.
+    pub fn units(&self) -> u64 {
+        self.pack.as_ref().map_or(1, |p| p.items)
+    }
+
+    pub fn sold_out(&self) -> bool {
+        self.max_supply.is_some_and(|max| self.minted >= max)
+    }
+}
+
+/// What a pack gives: `items` draws from `table`, a list of `(type, weight)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NftPack {
+    pub items: u64,
+    pub table: Vec<(u64, u64)>,
 }
 
 /// One NFT keyed by `(symbol, id)`.
