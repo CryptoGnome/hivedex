@@ -209,7 +209,12 @@ The buyer sends these in **one Hive transaction**, all in HIVE. Hive applies all
 ### 5.7 Changes to Existing Rules (from `NFT_BLOCK`)
 
 - `hivedex:reserve:<SYMBOL>` and `token.create` are also rejected while a collection has that symbol.
-- `checkpoint_root` also covers, after everything it covers today, the collection, type and NFT tables. Lookup indexes by owner, buyer and renter are local and not part of consensus.
+- `checkpoint_root` also covers, after everything it covers today, the whole collection table and then a running total of every type and NFT, so a node never has to read them all:
+  - Each stored record gives 2,048 bytes: the BLAKE3 extended output of `"hivedex:nft-record:v1" || table || symbol || id || record`, framed as in §5.6. `table` is `nft_types` or `nfts`, and `record` is the stored JSON.
+  - Those bytes are read as 1,024 little-endian 16-bit numbers. The total is their sum over all records, number by number, modulo `2^16` (LtHash, 1,024 x 16 bits). It starts at zero; a changed record is subtracted and added again.
+  - The checkpoint takes the label `nft_records` and then the 2,048 bytes of the total, both framed.
+  - Because records are not read again, one damaged on a node's own disk is noticed when it next changes, not at the next checkpoint.
+- Lookup indexes by owner, buyer and renter are local and not part of consensus.
 - An `nft_claim`, `nft_rent` or `nft_fill` transfer that achieves nothing, for example paid in HBD, is recorded as a local `fill.unmatched` event under the existing limit of `64` per block.
 - NFT sales and rentals do not count towards `GET /v1/leaderboard/usage`.
 

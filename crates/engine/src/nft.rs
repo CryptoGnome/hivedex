@@ -568,26 +568,81 @@ pub(crate) fn execute_fill(
     Ok((m, event, sale_price))
 }
 
-/// Write an op's changes.
+const RECORD_SUM_KEY: &str = "nft_record_sum";
+const RECORD_SUM_BYTES: usize = 2_048;
+
+/// Running total of every stored type and NFT (LtHash: 1,024 numbers of 16 bits, SPEC.md section 5.7).
+/// Records are added and taken away as they change, so a checkpoint never has to read them all.
+struct RecordSum([u16; RECORD_SUM_BYTES / 2]);
+
+impl RecordSum {
+    fn change(&mut self, table: &str, symbol: &str, id: u64, record: &[u8], apply: fn(u16, u16) -> u16) {
+        let mut h = blake3::Hasher::new();
+        for field in [b"hivedex:nft-record:v1", table.as_bytes(), symbol.as_bytes(), &id.to_be_bytes(), record] {
+            hash_framed(&mut h, field);
+        }
+        let mut element = [0u8; RECORD_SUM_BYTES];
+        h.finalize_xof().fill(&mut element);
+        for (n, pair) in self.0.iter_mut().zip(element.as_chunks::<2>().0) {
+            *n = apply(*n, u16::from_le_bytes(*pair));
+        }
+    }
+
+    fn add(&mut self, table: &str, symbol: &str, id: u64, record: &[u8]) {
+        self.change(table, symbol, id, record, u16::wrapping_add);
+    }
+
+    fn remove(&mut self, table: &str, symbol: &str, id: u64, record: &[u8]) {
+        self.change(table, symbol, id, record, u16::wrapping_sub);
+    }
+}
+
+/// The running total as stored: little-endian numbers, all zero while there are no records.
+pub(crate) fn read_record_sum(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<[u8; RECORD_SUM_BYTES], EngineError> {
+    match meta.get(RECORD_SUM_KEY)? {
+        Some(v) => v.value().try_into().map_err(|_| EngineError::Storage("corrupt NFT record total".into())),
+        None => Ok([0; RECORD_SUM_BYTES]),
+    }
+}
+
+/// Write an op's changes, and update the running total with them.
 pub(crate) fn apply(w: &WriteTransaction, m: &NftMutations) -> Result<(), EngineError> {
     let symbol = m.symbol.as_str();
     if let Some(col) = &m.collection {
         w.open_table(NFT_COLLECTIONS)?.insert(symbol, serde_json::to_vec(col).map_err(storage)?.as_slice())?;
     }
-    if !m.types.is_empty() {
-        let mut t = w.open_table(NFT_TYPES)?;
-        for (id, ty) in &m.types {
-            t.insert((symbol, *id), serde_json::to_vec(ty).map_err(storage)?.as_slice())?;
+    if m.types.is_empty() && m.nfts.is_empty() {
+        return Ok(());
+    }
+
+    let mut meta = w.open_table(META)?;
+    let stored = read_record_sum(&meta)?;
+    let mut sum = RecordSum(std::array::from_fn(|n| u16::from_le_bytes([stored[2 * n], stored[2 * n + 1]])));
+    let mut types = w.open_table(NFT_TYPES)?;
+    for (id, ty) in &m.types {
+        let record = serde_json::to_vec(ty).map_err(storage)?;
+        if let Some(old) = types.insert((symbol, *id), record.as_slice())? {
+            sum.remove("nft_types", symbol, *id, old.value());
+        }
+        sum.add("nft_types", symbol, *id, &record);
+    }
+    let mut nfts = w.open_table(NFTS)?;
+    for (id, nft) in &m.nfts {
+        let record = nft.as_ref().map(serde_json::to_vec).transpose().map_err(storage)?;
+        let old = match &record {
+            Some(record) => nfts.insert((symbol, *id), record.as_slice())?,
+            None => nfts.remove((symbol, *id))?,
+        };
+        if let Some(old) = old {
+            sum.remove("nfts", symbol, *id, old.value());
+        }
+        if let Some(record) = &record {
+            sum.add("nfts", symbol, *id, record);
         }
     }
-    if !m.nfts.is_empty() {
-        let mut t = w.open_table(NFTS)?;
-        for (id, nft) in &m.nfts {
-            match nft {
-                Some(nft) => t.insert((symbol, *id), serde_json::to_vec(nft).map_err(storage)?.as_slice())?,
-                None => t.remove((symbol, *id))?,
-            };
-        }
-    }
+    let bytes: Vec<u8> = sum.0.iter().flat_map(|n| n.to_le_bytes()).collect();
+    meta.insert(RECORD_SUM_KEY, bytes.as_slice())?;
     Ok(())
 }

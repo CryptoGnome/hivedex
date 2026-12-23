@@ -6113,17 +6113,8 @@ fn compute_checkpoint_hashes(
 
     if block_num >= NFT_ACTIVATION_BLOCK {
         hash_str_bytes!(b"nft_collections", NFT_COLLECTIONS);
-        for (label, table) in [(&b"nft_types"[..], NFT_TYPES), (&b"nfts"[..], NFTS)] {
-            hash_framed(&mut h, label);
-            let t = w.open_table(table)?;
-            for entry in t.iter()? {
-                let (k, v) = entry?;
-                let (symbol, id) = k.value();
-                hash_framed(&mut h, symbol.as_bytes());
-                h.update(&id.to_be_bytes());
-                hash_framed(&mut h, v.value());
-            }
-        }
+        hash_framed(&mut h, b"nft_records");
+        hash_framed(&mut h, &nft::read_record_sum(&w.open_table(META)?)?);
     }
 
     Ok((h.root.finalize(), h.challenge.finalize()))

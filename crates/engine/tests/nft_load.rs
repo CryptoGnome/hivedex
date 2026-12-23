@@ -56,24 +56,36 @@ fn ten_full_collections() {
             "mutable_props": true, "metadata": {"name": "Load"}}))]);
         apply((0..500).map(|_| op(json!({"op": "nft.add_types", "symbol": sym,
             "types": vec![json!({"name": "Load test item", "image": img, "rarity": "Common"}); 20]}))).collect());
-        // 100 blocks of 10 ops x 100 mints. Long props are set afterwards: 100 of them exceed one op's 8 KB.
-        for k in 0..100u64 {
-            let (t, s) = apply((0..10).map(|i| op(json!({"op": "nft.mint", "symbol": sym,
-                "items": vec![json!({"to": format!("player{:010}", k * 10 + i), "type": 1}); 100]}))).collect());
-            assert_eq!(s.ops_applied, 10);
-            mint_ms.push(t.as_millis());
-        }
-        for ids in (1..=100_000u64).collect::<Vec<_>>().chunks(1_000) {
-            let ops: Vec<_> = ids.chunks(14).map(|ids| op(json!({"op": "nft.set_props", "symbol": sym,
-                "items": ids.iter().map(|id| json!({"id": id, "props": props})).collect::<Vec<_>>()}))).collect();
+        // The first collection measures full mint blocks: 10 ops x 100 mints, without props to fit 8 KB.
+        // The others mint with full props, 14 per op.
+        let per_op = if c == 0 { 100 } else { 14 };
+        for ids in (1..=100_000u64).collect::<Vec<_>>().chunks(if c == 0 { 1_000 } else { 5_000 }) {
+            let ops: Vec<_> = ids.chunks(per_op).map(|ids| op(json!({"op": "nft.mint", "symbol": sym,
+                "items": ids.iter().map(|id| json!({"to": format!("player{:010}", id / 100), "type": 1 + id % 10_000,
+                    "props": if c == 0 { "" } else { &props }})).collect::<Vec<_>>()}))).collect();
             let n = ops.len() as u64;
-            assert_eq!(apply(ops).1.ops_applied, n);
+            let (t, s) = apply(ops);
+            assert_eq!(s.ops_applied, n);
+            if c == 0 { mint_ms.push(t.as_millis()) }
         }
     }
     let (mut plain, mut checks) = (vec![], vec![]);
-    while checks.len() < 3 {
-        let (t, s) = apply(vec![]);
-        if s.checkpoint_root.is_some() { checks.push(t.as_millis()) } else { plain.push(t.as_micros()) }
+    // Checkpoints after building, after no change, and after 20,000 and 100,000 random NFTs were edited.
+    for edits in [0u64, 0, 20_000, 100_000] {
+        for c in 0..10 {
+            let ids: std::collections::BTreeSet<u64> = (0..edits / 10).map(|k| {
+                let h = blake3::hash(format!("{edits}-{c}-{k}-{}", checks.len()).as_bytes());
+                1 + u64::from_be_bytes(h.as_bytes()[..8].try_into().unwrap()) % 100_000
+            }).collect();
+            for ids in ids.into_iter().collect::<Vec<_>>().chunks(1_400) {
+                apply(ids.chunks(14).map(|ids| op(json!({"op": "nft.set_props", "symbol": format!("LOAD{c}"),
+                    "items": ids.iter().map(|id| json!({"id": id, "props": props})).collect::<Vec<_>>()}))).collect());
+            }
+        }
+        loop {
+            let (t, s) = apply(vec![]);
+            if s.checkpoint_root.is_some() { checks.push(t.as_millis()); break } else { plain.push(t.as_micros()) }
+        }
     }
 
     // The worst pack: 10 items from a 100-type table. 20 ops x 10 packs in one block.
@@ -104,7 +116,8 @@ fn ten_full_collections() {
     mint_ms.sort();
     plain.sort();
     println!("1,000,000 NFTs with full props, 100,000 types");
-    println!("checkpoint block: {checks:?} ms; empty block median {} us", plain[plain.len() / 2]);
+    println!("checkpoint block: unchanged {} ms, 20,000 edits {} ms, 100,000 edits {} ms", checks[1], checks[2], checks[3]);
+    println!("empty block median {} us", plain[plain.len() / 2]);
     println!("block with 1,000 mints: median {} ms, slowest {} ms", mint_ms[mint_ms.len() / 2], mint_ms[mint_ms.len() - 1]);
     println!("database {} MB; memory now {} MB, peak {} MB", std::fs::metadata(&path).unwrap().len() >> 20,
         status_kb("VmRSS") >> 10, status_kb("VmHWM") >> 10);

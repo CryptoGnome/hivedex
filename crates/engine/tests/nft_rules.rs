@@ -7,6 +7,7 @@
 
 use hivedex_engine::*;
 use hivedex_protocol::*;
+use redb::ReadableTable;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tempfile::{tempdir, TempDir};
@@ -441,6 +442,83 @@ fn a_checkpoint_covers_every_nft_table() {
     for (table, other) in [("collections", run(2, "Common", "a")), ("types", run(1, "Rare", "a")), ("nfts", run(1, "Common", "b"))] {
         assert_ne!(base, other, "checkpoint_root ignores {table}");
     }
+}
+
+#[test]
+fn a_checkpoint_sees_a_change_made_after_an_earlier_one() {
+    let run = |change: Option<(&str, Value)>| {
+        let mut s = Sim::with_nfts(70);
+        s.skip(1_001 - (s.next - NFT_BLOCK));
+        match change {
+            Some((who, body)) => s.ok(who, body),
+            None => s.skip(1),
+        }
+        s.skip(1_000);
+        s.checkpoint.unwrap()
+    };
+    let base = run(None);
+    assert_eq!(base, run(None));
+    for (who, body) in [
+        ("game", props(1, "x")), ("game", props(70, "x")), ("alice", transfer(&[64], "bob")), ("alice", burn(&[63])),
+        ("alice", list(&[5], 1_000, NFT_BLOCK + 9_000)), ("maker", mint1("alice", 1)),
+        ("maker", add_types(json!([{"name": "New", "image": IMG}]))),
+    ] {
+        assert_ne!(base, run(Some((who, body.clone()))), "missed: {body}");
+    }
+}
+
+/// The running total equals one worked out from the stored records alone, as SPEC.md §5.7 describes it.
+#[test]
+fn the_running_total_always_matches_the_stored_records() {
+    let mut s = Sim::at(NFT_BLOCK);
+    for symbol in ["KNIGHT", "KNIGHTS"] {
+        s.create("maker", symbol, json!({"capacity": 10_000, "mutable_props": true}));
+        for _ in 0..4 {
+            s.ok("maker", with(add_types(json!(vec![json!({"name": "A", "image": IMG}); 20])), json!({"symbol": symbol})));
+        }
+        s.ok("maker", with(mint(vec![json!({"to": "alice", "type": 1}); 100]), json!({"symbol": symbol})));
+    }
+    s.ok("maker", set_pack(80, 10, json!([[1, 1], [70, 1]])));
+    let packs = s.mint("alice", 80, 5); // ids 101..=105
+    s.ok("maker", mint(vec![json!({"to": "alice", "type": 2, "id": 6_400}), json!({"to": "alice", "type": 2, "id": MAX_CHOSEN_ID})]));
+    s.skip(1_001 - (s.next - NFT_BLOCK));
+    // After a first checkpoint: edit, burn, open, sell.
+    s.ok("maker", props(6_400, "new"));
+    s.ok("alice", burn(&(64..=100).collect::<Vec<_>>()));
+    s.ok("alice", open(&packs));
+    s.list("alice", 1, 10_000);
+    s.lock("bob", 1, 10_000);
+    assert!(s.send(vec![fill("bob", "alice", 9_900, 1), fee("bob", 100, 1)])[0]);
+    s.skip(2_001 - (s.next - NFT_BLOCK));
+
+    let Sim { _dir, e, .. } = s;
+    drop(e);
+    let db = redb::Database::open(_dir.path().join("n.redb")).unwrap();
+    let r = db.begin_read().unwrap();
+    let mut want = vec![0u16; 1_024];
+    let mut records = 0;
+    for (label, table) in [("nft_types", store::NFT_TYPES), ("nfts", store::NFTS)] {
+        for row in r.open_table(table).unwrap().iter().unwrap() {
+            let (k, v) = row.unwrap();
+            let (symbol, id) = k.value();
+            let mut h = blake3::Hasher::new();
+            for f in [&b"hivedex:nft-record:v1"[..], label.as_bytes(), symbol.as_bytes(), &id.to_be_bytes(), v.value()] {
+                h.update(&(f.len() as u64).to_be_bytes());
+                h.update(f);
+            }
+            let mut out = [0u8; 2_048];
+            h.finalize_xof().fill(&mut out);
+            for (n, pair) in out.chunks(2).enumerate() {
+                want[n] = want[n].wrapping_add(u16::from(pair[0]) + 256 * u16::from(pair[1]));
+            }
+            records += 1;
+        }
+    }
+    // 2 x 80 types; 2 x 100 swords, 2 with chosen ids and 50 from packs, less 37 burned.
+    assert_eq!(records, 160 + 200 + 2 + 50 - 37);
+    let want: Vec<u8> = want.iter().flat_map(|n| [(n % 256) as u8, (n / 256) as u8]).collect();
+    let meta = r.open_table(store::META).unwrap();
+    assert!(meta.get("nft_record_sum").unwrap().unwrap().value() == want, "running total differs from the stored records");
 }
 
 // ---- Types and artwork ------------------------------------------------------------------------
