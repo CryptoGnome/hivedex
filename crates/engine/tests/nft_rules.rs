@@ -1,0 +1,1084 @@
+//! NFT rules (SPEC.md §5), written before the implementation: every test is a way the feature
+//! could fail. Blocks of raw Hive operations go in, and only public results come out, so nothing
+//! here depends on how the rules are implemented.
+//!
+//! "Refused" is checked exactly: a block whose ops are all refused must have the `state_root` of an
+//! empty block, so a partial change or a stray event fails the test.
+//!
+//! Needs engine internals, so written with the code: `checkpoint_root` covers every NFT table.
+
+use hivedex_engine::*;
+use hivedex_protocol::*;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use tempfile::{tempdir, TempDir};
+
+/// Placeholder until `NFT_ACTIVATION_BLOCK` exists in `hivedex-protocol`.
+const NFT_BLOCK: u64 = 200_000_000;
+const MAX_CHOSEN_ID: u64 = 1 << 52;
+const IMG: &str = "ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy";
+const FEES: &str = CLAIM_FEE_ACCOUNT;
+
+fn op(sender: &str, body: Value) -> HiveOperation {
+    HiveOperation::CustomJson(CustomJsonOp {
+        id: PROTOCOL_ID.into(),
+        required_auths: vec![sender.into()],
+        required_posting_auths: vec![],
+        json: body.to_string(),
+    })
+}
+
+fn pay_in(asset: L1Asset, from: &str, to: &str, raw: u128, memo: &str) -> HiveOperation {
+    HiveOperation::Transfer(L1TransferOp {
+        from: from.into(),
+        to: to.into(),
+        amount_raw: raw,
+        asset,
+        memo: memo.into(),
+    })
+}
+
+fn pay(from: &str, to: &str, raw: u128, memo: &str) -> HiveOperation {
+    pay_in(L1Asset::Hive, from, to, raw, memo)
+}
+
+/// One node fed one Hive transaction per block.
+struct Sim {
+    _dir: TempDir,
+    e: Engine,
+    next: u64,
+    root: Option<String>,
+}
+
+impl Sim {
+    fn at(first_block: u64) -> Self {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_with_config(dir.path().join("n.redb"), first_block, EngineConfig { history_days: 0 }).unwrap();
+        Sim { _dir: dir, e, next: first_block, root: None }
+    }
+
+    /// Collection `KNIGHT` by `maker` (minter `game`): capacity 100, 5% royalty, editable props.
+    /// Type 1 is unlimited, type 2 has an edition of 2.
+    fn new() -> Self {
+        let mut s = Sim::at(NFT_BLOCK);
+        s.create("maker", "KNIGHT", json!({"capacity": 100, "royalty_bps": 500, "mutable_props": true, "minters": ["game"]}));
+        s.ok("maker", add_types(json!([
+            {"name": "Iron Sword", "image": IMG, "rarity": "Common"},
+            {"name": "Dragon Blade", "image": IMG, "rarity": "Legendary", "max_supply": 2}
+        ])));
+        s
+    }
+
+    /// `new()` with NFTs 1..=n of type 1 owned by `alice`.
+    fn with_nfts(n: u64) -> Self {
+        let mut s = Sim::new();
+        s.mint("alice", 1, n);
+        s
+    }
+
+    fn block_id(num: u64) -> String {
+        format!("{num:08x}{}", &blake3::hash(&num.to_be_bytes()).to_hex()[..32])
+    }
+
+    /// Apply one block holding one transaction. Returns whether each op succeeded.
+    fn send(&mut self, ops: Vec<HiveOperation>) -> Vec<bool> {
+        let (b, n) = (self.next, ops.len());
+        let tx_id = format!("tx{b}");
+        let transactions = if ops.is_empty() {
+            vec![]
+        } else {
+            vec![HiveTransaction { tx_id: tx_id.clone(), operations: ops }]
+        };
+        let summary = self
+            .e
+            .apply_block(&HiveBlock {
+                block_num: b,
+                block_id: Self::block_id(b),
+                previous: Self::block_id(b - 1),
+                timestamp: "2026-12-15T06:00:00".into(),
+                witness: "w1".into(),
+                transactions,
+            })
+            .unwrap();
+        self.root = Some(summary.state_root);
+        self.next += 1;
+        let mut done = vec![false; n];
+        for r in self.e.get_tx_results(&tx_id).unwrap().unwrap_or_default() {
+            done[r.op_index as usize] = r.ok;
+        }
+        done
+    }
+
+    /// The root the next block gets if nothing in it changes state.
+    fn unchanged_root(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(&hex::decode(self.root.as_ref().expect("a block before this one")).unwrap());
+        h.update(&self.next.to_be_bytes());
+        h.update(Self::block_id(self.next).as_bytes());
+        h.finalize().to_hex().to_string()
+    }
+
+    #[track_caller]
+    fn ok_tx(&mut self, ops: Vec<HiveOperation>) {
+        let shown = format!("{ops:?}");
+        let done = self.send(ops);
+        assert!(done.iter().all(|d| *d), "should be accepted, got {done:?}: {shown}");
+    }
+
+    #[track_caller]
+    fn no_tx(&mut self, ops: Vec<HiveOperation>) {
+        let (shown, want) = (format!("{ops:?}"), self.unchanged_root());
+        let done = self.send(ops);
+        assert!(done.iter().all(|d| !*d), "should be refused, got {done:?}: {shown}");
+        assert_eq!(self.root.as_deref(), Some(want.as_str()), "refused but state changed: {shown}");
+    }
+
+    #[track_caller]
+    fn ok(&mut self, sender: &str, body: Value) {
+        self.ok_tx(vec![op(sender, body)]);
+    }
+
+    #[track_caller]
+    fn no(&mut self, sender: &str, body: Value) {
+        self.no_tx(vec![op(sender, body)]);
+    }
+
+    fn skip(&mut self, blocks: u64) {
+        for _ in 0..blocks {
+            self.send(vec![]);
+        }
+    }
+
+    #[track_caller]
+    fn reserve(&mut self, who: &str, symbol: &str, raw: u128) {
+        self.ok_tx(vec![pay(who, TOKEN_CREATE_FEE_ACCOUNT, raw, &format!("hivedex:reserve:{symbol}"))]);
+    }
+
+    #[track_caller]
+    fn create(&mut self, who: &str, symbol: &str, over: Value) {
+        self.reserve(who, symbol, 50_000);
+        self.ok(who, collection(symbol, over));
+    }
+
+    /// Mint `n` NFTs of `ty` to `to`; returns the ids from the event.
+    #[track_caller]
+    fn mint(&mut self, to: &str, ty: u64, n: u64) -> Vec<u64> {
+        let mut ids = vec![];
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(100);
+            self.ok("maker", mint(vec![json!({"to": to, "type": ty}); k as usize]));
+            ids.extend(self.last("nft.minted")["items"].as_array().unwrap().iter().map(|i| i[2].as_u64().unwrap()));
+            left -= k;
+        }
+        ids
+    }
+
+    #[track_caller]
+    fn last(&self, kind: &str) -> Value {
+        self.e.list_events_filtered(None, None, Some(kind), None, 1).unwrap().first().unwrap_or_else(|| panic!("no {kind} event")).details.clone()
+    }
+
+    /// Ownership seen from outside: only the owner of a free NFT can transfer it. Moves it back.
+    #[track_caller]
+    fn assert_owner(&mut self, who: &str, id: u64) {
+        self.ok(who, transfer(&[id], "probe"));
+        self.ok("probe", transfer(&[id], who));
+    }
+
+    #[track_caller]
+    fn list(&mut self, who: &str, id: u64, price: u128) {
+        let e = self.next + 1_000;
+        self.ok(who, list(&[id], price, e));
+    }
+
+    #[track_caller]
+    fn lock(&mut self, buyer: &str, id: u64, price: u128) {
+        self.ok_tx(vec![claim(buyer, id, price)]);
+    }
+}
+
+/// `base` with the fields of `over` replaced.
+fn with(mut base: Value, over: Value) -> Value {
+    for (k, v) in over.as_object().unwrap() {
+        base[k.as_str()] = v.clone();
+    }
+    base
+}
+
+fn collection(symbol: &str, over: Value) -> Value {
+    with(json!({"op": "nft.create_collection", "symbol": symbol, "capacity": 100, "royalty_bps": 0,
+        "mutable_props": false, "metadata": {"name": "Knights"}}), over)
+}
+fn add_types(types: Value) -> Value {
+    json!({"op": "nft.add_types", "symbol": "KNIGHT", "types": types})
+}
+fn mint(items: Vec<Value>) -> Value {
+    json!({"op": "nft.mint", "symbol": "KNIGHT", "items": items})
+}
+fn mint1(to: &str, ty: u64) -> Value {
+    mint(vec![json!({"to": to, "type": ty})])
+}
+fn props(id: u64, p: &str) -> Value {
+    json!({"op": "nft.set_props", "symbol": "KNIGHT", "items": [{"id": id, "props": p}]})
+}
+fn transfer(ids: &[u64], to: &str) -> Value {
+    json!({"op": "nft.transfer", "symbol": "KNIGHT", "ids": ids, "to": to})
+}
+fn burn(ids: &[u64]) -> Value {
+    json!({"op": "nft.burn", "symbol": "KNIGHT", "ids": ids})
+}
+fn list(ids: &[u64], price: u128, expiry: u64) -> Value {
+    json!({"op": "nft.list", "symbol": "KNIGHT", "ids": ids, "price_hive": price.to_string(), "expiry_block": expiry})
+}
+fn rent_out(ids: &[u64], price: u128, expiry: u64, blocks: u64) -> Value {
+    with(list(ids, price, expiry), json!({"rent_blocks": blocks}))
+}
+fn unlist(ids: &[u64]) -> Value {
+    json!({"op": "nft.unlist", "symbol": "KNIGHT", "ids": ids})
+}
+fn open(ids: &[u64]) -> Value {
+    json!({"op": "nft.open", "symbol": "KNIGHT", "ids": ids})
+}
+fn set_pack(ty: u64, items: u64, table: Value) -> Value {
+    json!({"op": "nft.set_pack", "symbol": "KNIGHT", "type": ty, "items": items, "table": table})
+}
+fn issuer(to: &str) -> Value {
+    json!({"op": "nft.transfer_issuer", "symbol": "KNIGHT", "new_issuer": to})
+}
+fn close() -> Value {
+    json!({"op": "nft.close_mint", "symbol": "KNIGHT"})
+}
+fn minters(m: Value) -> Value {
+    json!({"op": "nft.set_minters", "symbol": "KNIGHT", "minters": m})
+}
+
+fn lock_fee(price: u128) -> u128 {
+    (price * 10).div_ceil(10_000).max(1)
+}
+fn claim(buyer: &str, id: u64, price: u128) -> HiveOperation {
+    pay(buyer, FEES, lock_fee(price), &format!("hivedex:nft_claim:KNIGHT:{id}:{price}"))
+}
+fn rent(buyer: &str, id: u64, price: u128, blocks: u64) -> HiveOperation {
+    pay(buyer, FEES, lock_fee(price), &format!("hivedex:nft_rent:KNIGHT:{id}:{price}:{blocks}"))
+}
+fn fill(from: &str, seller: &str, raw: u128, id: u64) -> HiveOperation {
+    pay(from, seller, raw, &format!("hivedex:nft_fill:KNIGHT:{id}"))
+}
+fn royalty(from: &str, to: &str, raw: u128, id: u64) -> HiveOperation {
+    pay(from, to, raw, &format!("hivedex:nft_royalty:KNIGHT:{id}"))
+}
+fn fee(from: &str, raw: u128, id: u64) -> HiveOperation {
+    pay(from, FEES, raw, &format!("hivedex:nft_fee:KNIGHT:{id}"))
+}
+/// The full, correct payment for a 10.000 HIVE sale by `alice` with 5% to `maker`.
+fn full(buyer: &str, id: u64) -> Vec<HiveOperation> {
+    vec![fill(buyer, "alice", 9_400, id), royalty(buyer, "maker", 500, id), fee(buyer, 100, id)]
+}
+/// Pay when settlement is expected to fail: the plain Hive transfers still happen, state must not change.
+fn without(mut ops: Vec<HiveOperation>, i: usize) -> Vec<HiveOperation> {
+    ops.remove(i);
+    ops
+}
+
+// ---- Activation -------------------------------------------------------------------------------
+
+#[test]
+fn nothing_nft_has_any_effect_before_activation() {
+    let mut s = Sim::at(112_900_000);
+    s.reserve("maker", "KNIGHT", 50_000);
+    for body in [
+        collection("KNIGHT", json!({})), add_types(json!([{"name": "A", "image": IMG}])), mint1("alice", 1),
+        props(1, "x"), transfer(&[1], "bob"), burn(&[1]), list(&[1], 1_000, 112_901_000), unlist(&[1]), open(&[1]),
+        set_pack(1, 1, json!([[2, 1]])), issuer("bob"), close(), minters(json!([])),
+    ] {
+        s.no("maker", body);
+    }
+    let mut memos = full("bob", 1);
+    memos.extend([claim("bob", 1, 10_000), rent("bob", 1, 10_000, 28_800)]);
+    s.no_tx(memos);
+    assert!(s.e.list_events_filtered(None, None, Some("fill.unmatched"), None, 5).unwrap().is_empty());
+}
+
+#[test]
+fn activation_starts_exactly_at_its_block() {
+    let mut s = Sim::at(NFT_BLOCK - 2);
+    s.reserve("maker", "KNIGHT", 50_000);
+    s.no("maker", collection("KNIGHT", json!({})));
+    s.ok("maker", collection("KNIGHT", json!({})));
+}
+
+#[test]
+fn every_op_needs_active_authority() {
+    let mut s = Sim::with_nfts(1);
+    let exp = s.next + 500;
+    for (who, body) in [
+        ("maker", mint1("alice", 1)), ("maker", close()), ("maker", issuer("bob")), ("maker", minters(json!([]))),
+        ("game", props(1, "x")), ("alice", transfer(&[1], "bob")), ("alice", burn(&[1])), ("alice", list(&[1], 1_000, exp)),
+    ] {
+        s.no_tx(vec![HiveOperation::CustomJson(CustomJsonOp {
+            id: PROTOCOL_ID.into(),
+            required_auths: vec![],
+            required_posting_auths: vec![who.into()],
+            json: body.to_string(),
+        })]);
+    }
+}
+
+// ---- Collections ------------------------------------------------------------------------------
+
+#[test]
+fn capacity_never_exceeds_what_was_paid() {
+    let mut s = Sim::at(NFT_BLOCK);
+    for (sym, paid, over, max) in [
+        ("AA", 50_000u128, 10_001u64, 10_000u64), ("BB", 99_999, 10_001, 10_000), ("CC", 100_000, 20_001, 20_000),
+        ("DD", 500_000, 100_001, 100_000), ("EE", 5_000_000, 100_001, 100_000),
+    ] {
+        s.reserve("maker", sym, paid);
+        s.no("maker", collection(sym, json!({"capacity": over})));
+        s.no("maker", collection(sym, json!({"capacity": 0})));
+        s.ok("maker", collection(sym, json!({"capacity": max})));
+    }
+}
+
+#[test]
+fn a_collection_needs_the_senders_own_live_unused_reservation() {
+    let mut s = Sim::at(NFT_BLOCK);
+    s.skip(1);
+    s.no("maker", collection("KNIGHT", json!({})));
+    s.reserve("maker", "KNIGHT", 50_000);
+    s.no("mallory", collection("KNIGHT", json!({})));
+    s.skip(RESERVATION_TTL_BLOCKS);
+    s.no("maker", collection("KNIGHT", json!({})));
+    s.create("maker", "KNIGHT", json!({}));
+    s.no("maker", collection("KNIGHT", json!({})));
+}
+
+#[test]
+fn a_token_and_a_collection_never_share_a_symbol() {
+    let token = |sym: &str| json!({"op": "token.create", "symbol": sym, "precision": 3, "max_supply": "1000",
+        "initial_supply": "1000", "mintable": false});
+    let mut s = Sim::new();
+    s.no_tx(vec![pay("bob", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:KNIGHT")]);
+    s.no("maker", token("KNIGHT"));
+    s.reserve("bob", "COIN", 50_000);
+    s.ok("bob", token("COIN"));
+    s.no_tx(vec![pay("maker", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:COIN")]);
+    s.no("bob", collection("COIN", json!({})));
+}
+
+#[test]
+fn bad_collection_settings_are_refused() {
+    let mut s = Sim::at(NFT_BLOCK);
+    s.reserve("maker", "KNIGHT", 50_000);
+    let eleven: Vec<String> = (0..11).map(|i| format!("game{i}")).collect();
+    for bad in [
+        json!({"royalty_bps": 1_001}), json!({"metadata": {}}), json!({"metadata": {"name": ""}}),
+        json!({"metadata": {"name": "K", "icon_url": "https://example.com/a.png"}}),
+        json!({"metadata": {"name": "K", "metadata_uri": "https://example.com/a.json"}}),
+        json!({"minters": eleven}), json!({"minters": ["game", "game"]}), json!({"minters": ["null"]}),
+    ] {
+        s.no("maker", collection("KNIGHT", bad));
+    }
+    s.ok("maker", collection("KNIGHT", json!({"royalty_bps": 1_000, "metadata": {"name": "K", "icon_url": IMG}})));
+}
+
+#[test]
+fn only_the_issuer_controls_a_collection() {
+    let mut s = Sim::with_nfts(1);
+    let meta = json!({"op": "nft.set_meta", "symbol": "KNIGHT", "metadata": {"name": "New"}});
+    for who in ["game", "alice", "mallory"] {
+        for body in [add_types(json!([{"name": "A", "image": IMG}])), set_pack(1, 1, json!([[2, 1]])), close(),
+            minters(json!([who])), issuer(who), meta.clone()] {
+            s.no(who, body);
+        }
+    }
+    s.skip(SET_META_COOLDOWN_BLOCKS);
+    s.ok("maker", meta.clone());
+    s.no("maker", meta);
+}
+
+#[test]
+fn a_new_issuer_takes_over_and_old_helpers_lose_access() {
+    let mut s = Sim::with_nfts(1);
+    s.ok("maker", issuer("studio"));
+    s.no("maker", mint1("bob", 1));
+    s.no("game", mint1("bob", 1));
+    s.no("game", props(1, "x"));
+    s.ok("studio", mint1("bob", 1));
+}
+
+#[test]
+fn giving_the_issuer_role_to_null_freezes_the_collection() {
+    let mut s = Sim::with_nfts(1);
+    s.ok("maker", issuer("null"));
+    for who in ["maker", "game", "null"] {
+        s.no(who, mint1("bob", 1));
+        s.no(who, props(1, "x"));
+        s.no(who, add_types(json!([{"name": "A", "image": IMG}])));
+    }
+    s.assert_owner("alice", 1);
+}
+
+// ---- Types and artwork ------------------------------------------------------------------------
+
+#[test]
+fn artwork_must_be_an_ipfs_address() {
+    let mut s = Sim::new();
+    let cid = &IMG[7..];
+    for bad in [
+        "", "https://example.com/a.png", "http://example.com", "ipfs://", "ipfs:/x", "IPFS://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWWCcU",
+        "ipfs://notacid", "ipfs://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWWCc0", "javascript:alert(1)", "data:image/png;base64,AA",
+        &format!("ipfs://{cid}/"), &format!("ipfs://{cid}/../a.png"), &format!("ipfs://{cid}/./a.png"),
+        &format!("ipfs://{cid}//a.png"), &format!("ipfs://{cid}/a b.png"), &format!("ipfs://{cid}/a?x=1"),
+        &format!("ipfs://{cid}/%2e%2e"), &format!("ipfs://{cid}/{}", "a".repeat(62)), &format!(" {IMG}"),
+        &format!("https://ipfs.io/ipfs/{cid}"),
+    ] {
+        s.no("maker", add_types(json!([{"name": "A", "image": bad}])));
+        if !bad.is_empty() {
+            s.no("maker", add_types(json!([{"name": "A", "image": IMG, "metadata_uri": bad}])));
+        }
+    }
+    for good in [
+        IMG.to_string(), "ipfs://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWWCcUj".into(),
+        format!("ipfs://{cid}/set-1/a_b~c.png"), format!("ipfs://{cid}/{}", "a".repeat(61)),
+    ] {
+        s.ok("maker", add_types(json!([{"name": "A", "image": good, "metadata_uri": good}])));
+    }
+}
+
+#[test]
+fn bad_types_are_refused_and_one_bad_entry_refuses_the_whole_op() {
+    let mut s = Sim::new();
+    let good = json!({"name": "A", "image": IMG});
+    for bad in [
+        json!({"name": ""}), json!({"name": "a".repeat(65)}), json!({"name": "A\u{200B}B"}),
+        json!({"rarity": "r".repeat(33)}), json!({"max_supply": 0}),
+    ] {
+        s.no("maker", add_types(json!([good, with(good.clone(), bad), good])));
+    }
+    s.no("maker", add_types(json!([])));
+    s.no("maker", add_types(json!(vec![good.clone(); 21])));
+    s.ok("maker", add_types(json!(vec![good.clone(); 20])));
+    // Types 1..=22 exist now. Capacity is 100, so 78 more fit.
+    for _ in 0..3 {
+        s.ok("maker", add_types(json!(vec![good.clone(); 20])));
+    }
+    s.no("maker", add_types(json!(vec![good.clone(); 19])));
+    s.ok("maker", add_types(json!(vec![good.clone(); 18])));
+    s.no("maker", add_types(json!([good])));
+}
+
+// ---- Minting ----------------------------------------------------------------------------------
+
+#[test]
+fn a_collection_never_holds_more_than_its_capacity() {
+    let mut s = Sim::with_nfts(99);
+    s.no("maker", mint(vec![json!({"to": "bob", "type": 1}); 2]));
+    s.ok("maker", mint1("bob", 1));
+    s.no("maker", mint1("bob", 1));
+    // Burning frees space, but an id never comes back.
+    s.ok("alice", burn(&[5, 6]));
+    s.no("maker", mint(vec![json!({"to": "bob", "type": 1, "id": 5})]));
+    assert_eq!(s.mint("bob", 1, 2), vec![101, 102]);
+    s.no("maker", mint1("bob", 1));
+}
+
+#[test]
+fn an_edition_never_exceeds_its_size_even_after_burning() {
+    let mut s = Sim::new();
+    s.no("maker", mint(vec![json!({"to": "alice", "type": 2}); 3]));
+    let ids = s.mint("alice", 2, 2);
+    s.no("maker", mint1("alice", 2));
+    s.ok("alice", burn(&ids));
+    s.no("maker", mint1("alice", 2));
+}
+
+#[test]
+fn ids_only_go_up_and_no_chosen_id_can_block_later_mints() {
+    let mut s = Sim::new();
+    let with_id = |id: u64| mint(vec![json!({"to": "alice", "type": 1, "id": id})]);
+    s.no("maker", with_id(0));
+    s.ok("maker", with_id(500));
+    s.no("maker", with_id(500));
+    s.no("maker", with_id(499));
+    s.no("maker", mint(vec![json!({"to": "alice", "type": 1, "id": 502}), json!({"to": "alice", "type": 1, "id": 501})]));
+    assert_eq!(s.mint("alice", 1, 1), vec![501]);
+    s.no("maker", with_id(MAX_CHOSEN_ID + 1));
+    s.no("maker", with_id(u64::MAX));
+    s.ok("maker", with_id(MAX_CHOSEN_ID));
+    assert_eq!(s.mint("alice", 1, 2), vec![MAX_CHOSEN_ID + 1, MAX_CHOSEN_ID + 2]);
+}
+
+#[test]
+fn only_current_minters_can_mint() {
+    let mut s = Sim::new();
+    s.no("mallory", mint1("mallory", 1));
+    s.ok("game", mint1("alice", 1));
+    s.ok("maker", minters(json!(["game2"])));
+    s.no("game", mint1("alice", 1));
+    s.ok("game2", mint1("alice", 1));
+    s.no("maker", minters(json!(["a11", "a12", "a13", "a14", "a15", "a16", "a17", "a18", "a19", "a20", "a21"])));
+    s.no("maker", minters(json!(["null"])));
+    s.no("maker", minters(json!(["game", "game"])));
+}
+
+#[test]
+fn closing_the_mint_is_final() {
+    let mut s = Sim::new();
+    s.ok("maker", close());
+    for who in ["maker", "game"] {
+        s.no(who, mint1("alice", 1));
+    }
+    s.no("maker", add_types(json!([{"name": "A", "image": IMG}])));
+    s.no("maker", set_pack(1, 1, json!([[2, 1]])));
+    s.no("maker", close());
+}
+
+#[test]
+fn one_bad_entry_refuses_the_whole_mint() {
+    let mut s = Sim::new();
+    let good = json!({"to": "alice", "type": 1});
+    for bad in [
+        json!({"to": "null", "type": 1}), json!({"to": "alice", "type": 0}), json!({"to": "alice", "type": 3}),
+        json!({"to": "Not Valid", "type": 1}), json!({"to": "alice", "type": 1, "props": "x".repeat(129)}),
+        json!({"to": "alice", "type": 1, "props": "a\u{200B}b"}),
+    ] {
+        s.no("maker", mint(vec![good.clone(), bad, good.clone()]));
+    }
+    s.no("maker", mint(vec![]));
+    s.no("maker", mint(vec![good.clone(); 101]));
+    s.ok("maker", mint(vec![good; 100]));
+}
+
+// ---- Properties, transfers, burning -----------------------------------------------------------
+
+#[test]
+fn props_change_only_when_the_collection_allows_it() {
+    let mut s = Sim::with_nfts(2);
+    s.ok("game", props(1, "lvl=2"));
+    s.ok("maker", props(1, &"x".repeat(128)));
+    s.no("alice", props(1, "lvl=99"));
+    s.no("game", props(1, &"x".repeat(129)));
+    s.no("game", props(3, "x"));
+    let set = |items: Value| json!({"op": "nft.set_props", "symbol": "KNIGHT", "items": items});
+    s.no("game", set(json!([{"id": 1, "props": "a"}, {"id": 3, "props": "a"}])));
+    s.no("game", set(json!([{"id": 1, "props": "a"}, {"id": 1, "props": "b"}])));
+    s.no("game", set(json!([])));
+
+    s.create("maker", "FIXED", json!({"mutable_props": false}));
+    s.ok("maker", with(add_types(json!([{"name": "A", "image": IMG}])), json!({"symbol": "FIXED"})));
+    s.ok("maker", with(mint1("alice", 1), json!({"symbol": "FIXED"})));
+    s.no("maker", with(props(1, "x"), json!({"symbol": "FIXED"})));
+}
+
+#[test]
+fn only_the_owner_can_move_or_burn_and_batches_are_all_or_nothing() {
+    let mut s = Sim::with_nfts(60);
+    let bobs = s.mint("bob", 1, 1)[0];
+    for who in ["mallory", "maker", "game"] {
+        s.no(who, transfer(&[1], "mallory"));
+        s.no(who, burn(&[1]));
+    }
+    for ids in [&[1, bobs][..], &[1, 999], &[1, 1], &[], &(1..=51).collect::<Vec<_>>()] {
+        s.no("alice", transfer(ids, "carol"));
+        s.no("alice", burn(ids));
+    }
+    s.no("alice", transfer(&[1], "alice"));
+    s.no("alice", transfer(&[1], "null"));
+    s.ok("alice", with(transfer(&[1, 2], "carol"), json!({"memo": "gift"})));
+    s.no("alice", transfer(&[1], "bob"));
+    s.ok("carol", burn(&[1]));
+    s.no("carol", transfer(&[1], "bob"));
+    s.no("carol", burn(&[1]));
+    s.ok("alice", transfer(&(3..=52).collect::<Vec<_>>(), "carol")); // exactly 50
+    s.no("game", props(1, "x"));
+}
+
+// ---- Listing ----------------------------------------------------------------------------------
+
+#[test]
+fn a_listed_nft_cannot_leave_until_unlisted_or_expired() {
+    let mut s = Sim::with_nfts(2);
+    let exp = s.next + 60;
+    s.ok("alice", list(&[1, 2], 10_000, exp));
+    s.no("alice", transfer(&[1], "bob"));
+    s.no("alice", burn(&[1]));
+    s.no("mallory", unlist(&[1]));
+    s.ok("alice", unlist(&[1]));
+    s.no("alice", unlist(&[1]));
+    s.ok("alice", transfer(&[1], "bob"));
+    s.skip(exp - s.next - 1);
+    s.no("alice", transfer(&[2], "bob"));
+    s.ok("alice", transfer(&[2], "bob")); // block_num == expiry_block
+}
+
+#[test]
+fn bad_listings_are_refused() {
+    let mut s = Sim::with_nfts(2);
+    let bobs = s.mint("bob", 1, 1)[0];
+    let b = s.next;
+    s.no("alice", list(&[1], 99, b + 500));
+    s.no("alice", list(&[1], 1_000_000_000_001, b + 500));
+    s.no("alice", list(&[1], 10_000, b));
+    s.no("alice", list(&[1], 10_000, b + 60)); // sent 3 blocks later, so under 60 ahead
+    s.no("alice", list(&[1], 10_000, b + 870_000));
+    s.no("alice", list(&[1, bobs], 10_000, b + 500));
+    s.no("alice", list(&[1, 1], 10_000, b + 500));
+    s.no("alice", with(list(&[1], 10_000, b + 500), json!({"price_hive": "010000"})));
+    s.no("alice", rent_out(&[1], 10_000, b + 500, 28_799));
+    s.no("alice", rent_out(&[1], 10_000, b + 500, 2_592_001));
+    s.ok("alice", list(&[1], 100, b + 500));
+}
+
+// ---- Buying -----------------------------------------------------------------------------------
+
+#[test]
+fn a_sale_moves_the_nft_once_and_reports_the_exact_split() {
+    let mut s = Sim::with_nfts(1);
+    s.list("alice", 1, 10_000);
+    s.lock("bob", 1, 10_000);
+    let l = s.last("nft.locked");
+    assert_eq!((&l["seller_amount"], &l["royalty"], &l["fee"]), (&json!("9400"), &json!("500"), &json!("100")));
+    assert_eq!((&l["seller"], &l["royalty_to"]), (&json!("alice"), &json!("maker")));
+    assert!(s.send(full("bob", 1))[0]);
+    assert_eq!(s.last("nft.sold")["price_hive"], json!("10000"));
+    s.no("alice", transfer(&[1], "alice2"));
+    s.assert_owner("bob", 1);
+    s.no_tx(full("bob", 1));
+    assert!(s.e.usage_leaderboard(HISTORY_RETENTION_BLOCKS, 10).unwrap().2.is_empty(), "NFT sales must not earn SWAP rewards");
+}
+
+#[test]
+fn payment_order_and_overpayment_do_not_matter() {
+    for ops in [
+        vec![fee("bob", 100, 1), royalty("bob", "maker", 500, 1), fill("bob", "alice", 9_400, 1)],
+        vec![royalty("bob", "maker", 501, 1), fill("bob", "alice", 20_000, 1), fee("bob", 101, 1)],
+    ] {
+        let mut s = Sim::with_nfts(1);
+        s.list("alice", 1, 10_000);
+        s.lock("bob", 1, 10_000);
+        s.send(ops);
+        s.assert_owner("bob", 1);
+    }
+}
+
+#[test]
+fn nothing_is_delivered_without_the_full_payment_in_one_transaction() {
+    let mut s = Sim::with_nfts(1);
+    s.list("alice", 1, 10_000);
+    s.lock("bob", 1, 10_000);
+    let hbd = |i: usize| {
+        let mut ops = full("bob", 1);
+        if let HiveOperation::Transfer(t) = &mut ops[i] {
+            t.asset = L1Asset::Hbd;
+        }
+        ops
+    };
+    let bad: Vec<Vec<HiveOperation>> = vec![
+        // One part missing; sent as separate transactions this is "split over two transactions".
+        without(full("bob", 1), 0), without(full("bob", 1), 1), without(full("bob", 1), 2),
+        // One unit short.
+        vec![fill("bob", "alice", 9_399, 1), royalty("bob", "maker", 500, 1), fee("bob", 100, 1)],
+        vec![fill("bob", "alice", 9_400, 1), royalty("bob", "maker", 499, 1), fee("bob", 100, 1)],
+        vec![fill("bob", "alice", 9_400, 1), royalty("bob", "maker", 500, 1), fee("bob", 99, 1)],
+        // Two partial transfers never add up.
+        vec![fill("bob", "alice", 4_700, 1), fill("bob", "alice", 4_700, 1), royalty("bob", "maker", 500, 1), fee("bob", 100, 1)],
+        vec![fill("bob", "alice", 9_400, 1), royalty("bob", "maker", 250, 1), royalty("bob", "maker", 250, 1), fee("bob", 100, 1)],
+        // Wrong recipient, payer or NFT.
+        vec![fill("bob", "carol", 9_400, 1), royalty("bob", "maker", 500, 1), fee("bob", 100, 1)],
+        vec![fill("bob", "alice", 9_400, 1), royalty("bob", "carol", 500, 1), fee("bob", 100, 1)],
+        vec![fill("bob", "alice", 9_400, 1), royalty("bob", "maker", 500, 1), fee("carol", 100, 1)],
+        vec![fill("bob", "alice", 9_400, 1), royalty("bob", "maker", 500, 1), fee("bob", 100, 2)],
+        full("mallory", 1),
+        // HBD is not HIVE.
+        hbd(0), hbd(1), hbd(2),
+    ];
+    for ops in bad {
+        s.no_tx(ops);
+    }
+    assert!(s.send(full("bob", 1))[0], "the lock must survive every bad attempt");
+}
+
+#[test]
+fn one_fee_never_covers_two_nfts() {
+    let mut s = Sim::with_nfts(2);
+    for id in [1, 2] {
+        s.list("alice", id, 10_000);
+        s.lock("bob", id, 10_000);
+    }
+    let mut ops = full("bob", 1);
+    ops.push(fill("bob", "alice", 9_400, 2));
+    s.send(ops);
+    s.assert_owner("bob", 1);
+    s.no("bob", transfer(&[2], "carol"));
+    let mut both = full("bob", 2);
+    both.extend(full("bob", 2));
+    let done = s.send(both);
+    assert!(done[0] && !done[3], "the same NFT must not settle twice");
+}
+
+#[test]
+fn a_payment_that_misses_is_recorded_for_support() {
+    let mut s = Sim::with_nfts(1);
+    s.no_tx(full("bob", 1));
+    let e = s.last("fill.unmatched");
+    assert_eq!((&e["from"], &e["to"], &e["amount"]), (&json!("bob"), &json!("alice"), &json!("9400")));
+    s.no_tx(vec![pay_in(L1Asset::Hbd, "bob", FEES, 10, "hivedex:nft_claim:KNIGHT:1:10000")]);
+    assert_eq!(s.last("fill.unmatched")["asset"], json!("HBD"));
+}
+
+#[test]
+fn two_buyers_never_hold_the_same_nft() {
+    let mut s = Sim::with_nfts(1);
+    s.list("alice", 1, 10_000);
+    let done = s.send(vec![claim("bob", 1, 10_000), claim("carol", 1, 10_000)]);
+    assert_eq!(done, vec![true, false]);
+    s.no_tx(full("carol", 1));
+    s.no_tx(vec![claim("bob", 1, 10_000)]);
+    assert!(s.send(full("bob", 1))[0]);
+}
+
+#[test]
+fn bad_locks_are_refused() {
+    let mut s = Sim::with_nfts(3);
+    s.no_tx(vec![claim("bob", 1, 10_000)]); // not listed
+    s.list("alice", 1, 10_000);
+    s.no_tx(vec![claim("bob", 1, 9_999)]);
+    s.no_tx(vec![claim("bob", 1, 10_001)]);
+    s.no_tx(vec![claim("alice", 1, 10_000)]);
+    s.no_tx(vec![claim(FEES, 1, 10_000)]);
+    s.no_tx(vec![claim("bob", 99, 10_000)]);
+    s.no_tx(vec![rent("bob", 1, 10_000, 28_800)]);
+    let memo = "hivedex:nft_claim:KNIGHT:1:10000";
+    s.no_tx(vec![pay("bob", FEES, 9, memo)]);
+    s.no_tx(vec![pay("bob", "carol", 10, memo)]);
+    s.no_tx(vec![pay_in(L1Asset::Hbd, "bob", FEES, 10, memo)]);
+    for odd in ["hivedex:nft_claim:KNIGHT:01:10000", "hivedex:nft_claim:KNIGHT:+1:10000", "hivedex:nft_claim:KNIGHT:1:010000",
+        "hivedex:nft_claim:KNIGHT:1", "hivedex:nft_claim:KNIGHT:1:10000:5"] {
+        s.no_tx(vec![pay("bob", FEES, 10, odd)]);
+    }
+    // A price raised in the same block, just before the lock.
+    let exp = s.next + 1_000;
+    let done = s.send(vec![op("alice", list(&[1], 50_000, exp)), claim("bob", 1, 10_000)]);
+    assert_eq!(done, vec![true, false]);
+    // Fewer than 30 blocks left.
+    let exp = s.next + 60;
+    s.ok("alice", list(&[2, 3], 10_000, exp));
+    s.skip(exp - 30 - s.next);
+    s.lock("bob", 2, 10_000);
+    s.no_tx(vec![claim("bob", 3, 10_000)]);
+}
+
+#[test]
+fn nothing_about_an_nft_changes_while_a_buyer_holds_it() {
+    let mut s = Sim::with_nfts(2);
+    s.list("alice", 1, 10_000);
+    s.lock("bob", 1, 10_000);
+    let exp = s.next + 500;
+    for body in [transfer(&[1], "carol"), burn(&[1]), unlist(&[1]), list(&[1], 20_000, exp), transfer(&[2, 1], "carol")] {
+        s.no("alice", body);
+    }
+    s.no("game", props(1, "ruined"));
+    s.no("maker", props(1, "ruined"));
+    assert!(s.send(full("bob", 1))[0]);
+    s.ok("game", props(1, "fine now"));
+}
+
+#[test]
+fn a_change_of_issuer_never_breaks_a_payment_in_progress() {
+    let mut s = Sim::with_nfts(1);
+    s.list("alice", 1, 10_000);
+    s.lock("bob", 1, 10_000);
+    s.ok("maker", issuer("studio"));
+    s.no_tx(vec![fill("bob", "alice", 9_400, 1), royalty("bob", "studio", 500, 1), fee("bob", 100, 1)]);
+    assert!(s.send(full("bob", 1))[0]);
+    // The next sale pays the new issuer.
+    s.list("bob", 1, 10_000);
+    s.lock("carol", 1, 10_000);
+    assert_eq!(s.last("nft.locked")["royalty_to"], json!("studio"));
+}
+
+#[test]
+fn no_royalty_is_owed_when_the_creator_trades_or_is_gone() {
+    let two = |buyer: &str, seller: &str| vec![fill(buyer, seller, 9_900, 1), fee(buyer, 100, 1)];
+    // Creator sells, then creator buys back.
+    let mut s = Sim::new();
+    s.mint("maker", 1, 1);
+    s.list("maker", 1, 10_000);
+    s.lock("bob", 1, 10_000);
+    assert_eq!(s.last("nft.locked")["royalty"], json!("0"));
+    assert!(s.send(two("bob", "maker"))[0]);
+    s.list("bob", 1, 10_000);
+    s.lock("maker", 1, 10_000);
+    assert!(s.send(two("maker", "bob"))[0]);
+    // Issuer is @null.
+    s.ok("maker", issuer("null"));
+    s.list("maker", 1, 10_000);
+    s.lock("bob", 1, 10_000);
+    assert!(s.send(two("bob", "maker"))[0]);
+}
+
+#[test]
+fn small_prices_round_without_losing_or_creating_hive() {
+    for price in [100u128, 101, 119, 199, 333, 1_999, 10_001] {
+        let mut s = Sim::with_nfts(1);
+        s.list("alice", 1, price);
+        s.lock("bob", 1, price);
+        let l = s.last("nft.locked");
+        let n = |k: &str| l[k].as_str().unwrap().parse::<u128>().unwrap();
+        assert_eq!(n("fee"), price.div_ceil(100));
+        assert_eq!(n("royalty"), price * 5 / 100);
+        assert_eq!(n("seller_amount") + n("royalty") + n("fee"), price);
+        assert!(s.send(vec![fill("bob", "alice", n("seller_amount"), 1), royalty("bob", "maker", n("royalty"), 1), fee("bob", n("fee"), 1)])[0]);
+    }
+}
+
+#[test]
+fn a_late_payment_settles_only_if_nothing_changed_since() {
+    let expired = || {
+        let mut s = Sim::with_nfts(1);
+        s.list("alice", 1, 10_000);
+        s.lock("bob", 1, 10_000);
+        s.skip(CLAIM_WINDOW_BLOCKS);
+        s
+    };
+    // Still listed and nobody else locked it.
+    let mut s = expired();
+    s.skip(5);
+    assert!(s.send(full("bob", 1))[0]);
+    // Another buyer locked it.
+    let mut s = expired();
+    s.lock("carol", 1, 10_000);
+    s.no_tx(full("bob", 1));
+    assert!(s.send(full("carol", 1))[0]);
+    // The owner did something else with it.
+    for body in [unlist(&[1]), list(&[1], 10_000, NFT_BLOCK + 5_000)] {
+        let mut s = expired();
+        s.ok("alice", body);
+        s.no_tx(full("bob", 1));
+    }
+    // The listing itself ran out.
+    let mut s = Sim::with_nfts(1);
+    let exp = s.next + 60;
+    s.ok("alice", list(&[1], 10_000, exp));
+    s.skip(exp - 30 - s.next);
+    s.lock("bob", 1, 10_000);
+    s.skip(CLAIM_WINDOW_BLOCKS);
+    s.no_tx(full("bob", 1));
+}
+
+#[test]
+fn a_lock_is_honoured_through_its_last_block_even_if_the_listing_ends() {
+    let mut s = Sim::with_nfts(1);
+    let exp = s.next + 60;
+    s.ok("alice", list(&[1], 10_000, exp));
+    s.skip(exp - 30 - s.next);
+    s.lock("bob", 1, 10_000);
+    s.skip(CLAIM_WINDOW_BLOCKS - 1);
+    s.no_tx(vec![claim("carol", 1, 10_000)]);
+    let _ = s;
+    let mut s = Sim::with_nfts(1);
+    let exp = s.next + 60;
+    s.ok("alice", list(&[1], 10_000, exp));
+    s.skip(exp - 30 - s.next);
+    s.lock("bob", 1, 10_000);
+    s.skip(CLAIM_WINDOW_BLOCKS - 1);
+    assert!(s.send(full("bob", 1))[0], "block_num == expires_block");
+}
+
+// ---- Renting ----------------------------------------------------------------------------------
+
+const DAY: u64 = 28_800;
+
+#[test]
+fn a_rental_never_moves_ownership_and_ends_by_itself() {
+    let mut s = Sim::with_nfts(1);
+    let exp = s.next + 1_000;
+    s.ok("alice", rent_out(&[1], 10_000, exp, DAY));
+    s.no_tx(vec![claim("bob", 1, 10_000)]); // a buyer can't be handed a rental
+    s.no_tx(vec![rent("bob", 1, 10_000, DAY + 1)]);
+    s.ok_tx(vec![rent("bob", 1, 10_000, DAY)]);
+    let start = s.next;
+    assert!(s.send(full("bob", 1))[0]);
+    assert_eq!(s.last("nft.rented")["until_block"], json!(start + DAY));
+    let exp = s.next + 1_000;
+    for who in ["alice", "bob"] {
+        for body in [transfer(&[1], "carol"), burn(&[1]), list(&[1], 10_000, exp), rent_out(&[1], 10_000, exp, DAY), unlist(&[1])] {
+            s.no(who, body);
+        }
+    }
+    s.ok("game", props(1, "xp=10"));
+    s.skip(start + DAY - s.next - 1);
+    s.no("alice", transfer(&[1], "carol"));
+    s.no("bob", transfer(&[1], "carol"));
+    s.ok("alice", transfer(&[1], "carol"));
+}
+
+#[test]
+fn a_sale_listing_never_settles_as_a_rental() {
+    let mut s = Sim::with_nfts(1);
+    s.list("alice", 1, 10_000);
+    s.no_tx(vec![rent("bob", 1, 10_000, DAY)]);
+    // Sale swapped for a rental at the same price, just before the lock.
+    let exp = s.next + 1_000;
+    let done = s.send(vec![op("alice", rent_out(&[1], 10_000, exp, DAY)), claim("bob", 1, 10_000)]);
+    assert_eq!(done, vec![true, false]);
+}
+
+// ---- Packs ------------------------------------------------------------------------------------
+
+/// `new()` plus type 3: a pack of `items` drawn from type 1 (weight 3) and the limited type 2 (weight 1).
+fn pack_sim(items: u64) -> Sim {
+    let mut s = Sim::new();
+    s.ok("maker", add_types(json!([{"name": "Pack", "image": IMG}])));
+    s.ok("maker", set_pack(3, items, json!([[1, 3], [2, 1]])));
+    s
+}
+
+/// The draw exactly as SPEC.md §5.6 describes it, written independently of the engine.
+fn expected_draw(block: u64, pack_id: u64, items: u64, table: &[(u64, u64)], left: &mut BTreeMap<u64, u64>) -> Vec<u64> {
+    let id = hex::decode(Sim::block_id(block)).unwrap();
+    (0..items)
+        .map(|i| {
+            let live: Vec<_> = table.iter().filter(|(t, _)| left.get(t).is_none_or(|n| *n > 0)).collect();
+            let mut h = blake3::Hasher::new();
+            for f in [&b"hivedex:nft-pack:v1"[..], &id, b"KNIGHT", &pack_id.to_be_bytes(), &i.to_be_bytes()] {
+                h.update(&(f.len() as u64).to_be_bytes());
+                h.update(f);
+            }
+            let total: u64 = live.iter().map(|(_, w)| w).sum();
+            // 256-bit big-endian value mod total, one byte at a time.
+            let mut n = h.finalize().as_bytes().iter().fold(0u64, |r, b| (r * 256 + u64::from(*b)) % total);
+            let t = live.iter().find(|(_, w)| if n < *w { true } else { n -= w; false }).unwrap().0;
+            if let Some(n) = left.get_mut(&t) {
+                *n -= 1;
+            }
+            t
+        })
+        .collect()
+}
+
+fn opened(s: &Sim, block: u64) -> Vec<(u64, Vec<u64>)> {
+    let mut v: Vec<_> = s.e.list_events_filtered(None, Some(block), Some("nft.pack_opened"), None, 200).unwrap().iter()
+        .map(|e| (e.details["pack_id"].as_u64().unwrap(),
+            e.details["items"].as_array().unwrap().iter().map(|i| i[0].as_u64().unwrap()).collect()))
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn pack_contents_match_the_published_formula() {
+    let mut s = pack_sim(5);
+    let packs = s.mint("alice", 3, 6);
+    let mut left = BTreeMap::from([(2, 2)]);
+    for group in packs.chunks(3) {
+        let b = s.next;
+        s.ok("alice", open(group));
+        let want: Vec<_> = group.iter().map(|p| (*p, expected_draw(b, *p, 5, &[(1, 3), (2, 1)], &mut left))).collect();
+        assert_eq!(opened(&s, b), want);
+        assert_ne!(want[0].1, want[1].1, "packs in one op must not share a result (pick other ids if this is chance)");
+    }
+    assert_eq!(left[&2], 0, "30 draws should have used both limited copies");
+}
+
+#[test]
+fn two_nodes_open_the_same_packs() {
+    let run = || {
+        let mut s = pack_sim(5);
+        let packs = s.mint("alice", 3, 10);
+        s.ok("alice", open(&packs));
+        s.root
+    };
+    assert_eq!(run(), run());
+}
+
+#[test]
+fn a_pack_can_always_be_opened() {
+    let mut s = pack_sim(10);
+    // Capacity 100: ten packs of ten fill it, even though only ten NFTs exist.
+    s.no("maker", mint(vec![json!({"to": "alice", "type": 3}); 11]));
+    let packs = s.mint("alice", 3, 10);
+    s.no("maker", mint1("alice", 1));
+    s.ok("maker", close());
+    s.ok("maker", issuer("null"));
+    s.ok("alice", open(&packs));
+    let total: usize = opened(&s, s.next - 1).iter().map(|(_, i)| i.len()).sum();
+    assert_eq!(total, 100);
+}
+
+#[test]
+fn burning_a_pack_frees_the_space_kept_for_its_contents() {
+    let mut s = pack_sim(10);
+    let packs = s.mint("alice", 3, 10);
+    s.ok("alice", burn(&packs[..1]));
+    s.no("maker", mint(vec![json!({"to": "alice", "type": 1}); 11]));
+    s.ok("maker", mint(vec![json!({"to": "alice", "type": 1}); 10]));
+}
+
+#[test]
+fn limited_items_in_a_pack_come_only_from_packs() {
+    let mut s = pack_sim(5);
+    s.no("maker", mint1("maker", 2));
+    s.no("game", mint1("maker", 2));
+    s.ok("maker", mint1("alice", 1));
+}
+
+#[test]
+fn only_the_owner_opens_a_free_pack_once() {
+    let mut s = pack_sim(2);
+    let p = s.mint("alice", 3, 12);
+    let sword = s.mint("alice", 1, 1)[0];
+    s.no("mallory", open(&p[..1]));
+    s.no("alice", open(&[sword]));
+    s.no("alice", open(&[p[0], p[0]]));
+    s.no("alice", open(&[p[0], sword]));
+    s.no("alice", open(&p[..11]));
+    s.no("alice", open(&[]));
+    let exp = s.next + 500;
+    s.ok("alice", list(&p[..1], 10_000, exp));
+    s.no("alice", open(&p[..1]));
+    s.lock("bob", p[0], 10_000);
+    s.no("alice", open(&p[..1]));
+    s.no("alice", rent_out(&p[1..2], 10_000, exp, DAY));
+    s.ok("alice", open(&p[1..2]));
+    s.no("alice", open(&p[1..2]));
+    s.no("alice", transfer(&p[1..2], "bob"));
+}
+
+#[test]
+fn bad_pack_tables_are_refused() {
+    let mut s = Sim::new();
+    s.ok("maker", add_types(json!([{"name": "Pack", "image": IMG}, {"name": "Pack 2", "image": IMG}, {"name": "Used", "image": IMG}])));
+    s.mint("alice", 5, 1);
+    for (items, table) in [
+        (0, json!([[1, 1]])), (11, json!([[1, 1]])), (1, json!([])), (1, json!([[1, 0]])), (1, json!([[1, 1_000_001]])),
+        (1, json!([[1, 1], [1, 1]])), (1, json!([[1, 1], [99, 1]])), (1, json!([[1, 1], [3, 1]])), (1, json!([[2, 1]])),
+    ] {
+        s.no("maker", set_pack(3, items, table));
+    }
+    s.no("maker", set_pack(5, 1, json!([[1, 1]]))); // copies already exist
+    s.ok("maker", set_pack(3, 1, json!([[1, 1], [5, 1]])));
+    s.no("maker", set_pack(3, 2, json!([[1, 1]]))); // odds are fixed
+    s.no("maker", set_pack(4, 1, json!([[1, 1], [3, 1]]))); // no packs in packs
+    s.no("maker", set_pack(1, 1, json!([[5, 1]]))); // already inside a pack
+}
+
+#[test]
+fn real_openings_follow_the_published_odds() {
+    let mut s = Sim::at(NFT_BLOCK);
+    s.create("maker", "KNIGHT", json!({"capacity": 10_000}));
+    s.ok("maker", add_types(json!([{"name": "A", "image": IMG}, {"name": "B", "image": IMG}, {"name": "C", "image": IMG}, {"name": "Pack", "image": IMG}])));
+    s.ok("maker", set_pack(4, 10, json!([[1, 70], [2, 25], [3, 5]])));
+    let mut got = BTreeMap::<u64, f64>::new();
+    for group in s.mint("alice", 4, 1_000).chunks(10) {
+        s.ok("alice", open(group));
+        for (_, items) in opened(&s, s.next - 1) {
+            items.iter().for_each(|t| *got.entry(*t).or_default() += 1.0);
+        }
+    }
+    // 10,000 draws. Chi-squared with 2 degrees of freedom stays under 13.8 in 99.9% of fair runs.
+    let chi: f64 = [(1, 7_000.0), (2, 2_500.0), (3, 500.0)].iter().map(|(t, e)| (got[t] - e) * (got[t] - e) / e).sum();
+    assert!(chi < 13.8, "chi-squared {chi:.1}, got {got:?}");
+}

@@ -201,7 +201,7 @@ The buyer sends these in **one Hive transaction**, all in HIVE. Hive applies all
 - **`nft.open`** burns the pack and mints its contents to the owner in the same op. There is no second step. Several packs in one op are opened one after another, each seeing the copies used by those before it.
 - **Contents:** for each item `i = 0..items`:
   1. Take the table entries, in table order, whose type still has copies left.
-  2. `h = blake3("hivedex:nft-pack:v1" || block_id || symbol || pack_id || i)`, each field length-framed. `block_id` is the 20-byte id of the Hive block containing the op; integers are `u64` big-endian.
+  2. `h = blake3("hivedex:nft-pack:v1" || block_id || symbol || pack_id || i)`, each field framed as its byte length (`u64` big-endian) followed by its bytes. `block_id` is the 20-byte id of the Hive block containing the op; integers are `u64` big-endian.
   3. `n = h mod (sum of those weights)`, reading `h` as a big-endian 256-bit integer.
   4. The entry whose cumulative weight range contains `n` is minted with an automatic id and empty `props`.
 - **Verifiable:** the block id does not exist when the player signs, and it is public afterwards, so anyone can recompute the contents. An opened pack is gone, so there is no second try. Nodes apply only irreversible blocks, so a result shown by a node is final.
