@@ -18,6 +18,7 @@ hashes all consensus tables into a `checkpoint_root`. Two nodes that disagree on
 | `crates/protocol` | Op and memo parsing (`ops.rs`), types and validation (`types.rs`), fixed-point math, **activation heights** (`constants.rs`). Pure, no I/O. |
 | `crates/engine` | The state machine. `executor.rs` applies blocks, `store.rs` declares the redb tables, `security_v2_tests.rs` is the activation replay test. |
 | `crates/hive-rpc` | Fetches Hive blocks; every batch must decode identically on `HIVEDEX_RPC_QUORUM` endpoints. |
+| `crates/nft` | Optional NFT test ledger (`HIVEDEX_NFT_TEST`, off by default). Has its own database and `state_root`, and only reads the engine. |
 | `crates/api` | Public HTTP and WebSocket API (per-IP limits) and an optional unthrottled internal listener for bots. |
 | `crates/node` | `hivedexd`: CLI flags and env vars, the sync loop. |
 | `crates/mm` | `hivedex-mm`: market maker, intent solver and buyback bot. Signs with an **active key**. |

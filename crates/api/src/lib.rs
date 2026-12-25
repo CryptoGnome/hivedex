@@ -1,3 +1,5 @@
+mod nft;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -99,6 +101,8 @@ pub struct AppState {
     operator_account: Option<Arc<str>>,
     /// Set only by [`build_internal_router`]: `/v1/challenge` answers for any operator.
     internal: bool,
+    /// The optional NFT ledger. `None` = this node doesn't keep it, and `/v1/nft/*` doesn't exist.
+    nft: Option<Arc<hivedex_nft::NftChain>>,
     engine_permits: Arc<Semaphore>,
     scan_permits: Arc<Semaphore>,
     markets_cache: Arc<tokio::sync::Mutex<Option<MarketsCache>>>,
@@ -145,6 +149,7 @@ impl AppState {
             limits: None,
             operator_account: None,
             internal: false,
+            nft: None,
             engine_permits: Arc::new(Semaphore::new(MAX_BLOCKING_QUERIES)),
             scan_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_SCANS)),
             markets_cache: Arc::new(tokio::sync::Mutex::new(None)),
@@ -160,6 +165,11 @@ impl AppState {
     /// Operator account (must already be a valid Hive account name) for `/v1/challenge`.
     pub fn with_operator_account(mut self, account: Option<String>) -> Self {
         self.operator_account = account.map(Arc::from);
+        self
+    }
+
+    pub fn with_nft(mut self, chain: Option<Arc<hivedex_nft::NftChain>>) -> Self {
+        self.nft = chain;
         self
     }
 
@@ -467,6 +477,7 @@ async fn public_guard(State(st): State<AppState>, mut req: Request, next: Next) 
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let nft = if state.nft.is_some() { nft::routes() } else { Router::new() };
     let rest = Router::new()
         .route("/", get(health))
         .route("/health", get(health))
@@ -491,6 +502,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/leaderboard/usage", get(usage_leaderboard))
         .route("/v1/txs", get(list_txs))
         .route("/v1/tx/{tx_id}", get(get_tx))
+        .merge(nft)
         .layer(ConcurrencyLimitLayer::new(64))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -1705,6 +1717,28 @@ mod tests {
         let (ws_tx, _) = broadcast::channel(4);
         let st = AppState::new(engine, Arc::new(AtomicU64::new(chain_lib)), ws_tx);
         (dir, st)
+    }
+
+    #[tokio::test]
+    async fn nft_routes_exist_only_when_the_ledger_is_on() {
+        let (dir, st) = empty_state(100);
+        let request = Request::builder().uri("/v1/nft/status").body(Body::empty()).unwrap();
+        let off = build_router(st.clone()).oneshot(request).await.unwrap();
+        assert_eq!(off.status(), StatusCode::NOT_FOUND);
+
+        let cfg = hivedex_nft::ChainConfig::testnet(100);
+        let chain = hivedex_nft::NftChain::open(dir.path().join("nft.redb"), cfg).unwrap();
+        let st = st.with_nft(Some(Arc::new(chain)));
+        let app = build_router(st.clone());
+        let (code, v) = get_json(&app, "/v1/nft/status").await;
+        assert_eq!((code, &v["chain"], &v["blocks_behind"]), (StatusCode::OK, &json!("hivedex-nft-test"), &json!(1)));
+        for list in ["collections", "collections/STAR/nfts", "accounts/alice/nfts", "market?sort=low", "activity?account=alice"] {
+            assert_eq!(get_json(&app, &format!("/v1/nft/{list}")).await.0, StatusCode::OK, "{list}");
+        }
+        for missing in ["collections/STAR", "nfts/STAR/1", "state-root/100", "snapshot"] {
+            assert_eq!(get_json(&app, &format!("/v1/nft/{missing}")).await.0, StatusCode::NOT_FOUND, "{missing}");
+        }
+        assert_eq!(get_json(&build_internal_router(st), "/v1/nft/snapshot").await.0, StatusCode::OK);
     }
 
     #[tokio::test]

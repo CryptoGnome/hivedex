@@ -73,6 +73,10 @@ curl -s "https://rpc.yourdomain.com/v1/challenge?operator=youraccount&nonce=0000
 
 How proof-of-indexing works: each reward round the buyback bot sends a fresh random nonce to `GET /v1/challenge?operator=<account>&nonce=<64 hex>&block=<checkpoint>`. The answer hashes the operator, nonce, checkpoint block, and a private full-state digest that is never served. Your public port answers only for your own `HIVEDEX_OPERATOR_ACCOUNT` (403 otherwise), so a proxy cannot borrow another node's answers. A bot that checks nodes must point `HIVEDEX_RPC_URL` at its own node's internal listener (`HIVEDEX_INTERNAL_BIND`), which answers for any operator, and automatically pauses node rewards if a quorum of staked peers disagrees with the local node's `state_root`.
 
+### Optional: NFT test ledger
+
+`HIVEDEX_NFT_TEST=true` in `.env` makes the node also keep the NFT test ledger and serve it under `/v1/nft/`. It is off by default and never changes HiveDEX's own state. See [crates/nft/README.md](crates/nft/README.md).
+
 ### Operational security & upgrades
 
 - **SSH-signed releases & bot isolation:** Release tags (`vX.Y.Z`) are SSH-signed and verified against `deploy/allowed_signers` in CI and against an out-of-repo pinned copy (`~/hivedex-deploy/allowed_signers`) in `deploy/hivedex-update.sh`. Unattended timer runs update `hivedexd` only; hot-key bots (`mm-bot`, `buyback-bot`) require a manual `--include-bots` run after review.

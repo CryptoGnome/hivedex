@@ -11,6 +11,8 @@ services:
       HIVEDEX_BATCH_SIZE: ${HIVEDEX_BATCH_SIZE:-100}
       HIVEDEX_POLL_MS: ${HIVEDEX_POLL_MS:-2000}
       HIVEDEX_HISTORY_DAYS: ${HIVEDEX_HISTORY_DAYS:-7}
+      # Optional NFT test ledger, kept in its own file. See crates/nft/README.md.
+      HIVEDEX_NFT_TEST: ${HIVEDEX_NFT_TEST:-false}
       # Distinct Hive RPC endpoints that must return identical blocks before they are applied.
       HIVEDEX_RPC_QUORUM: ${HIVEDEX_RPC_QUORUM:-2}
       # Public port is only reachable through Caddy, which sets X-Forwarded-For.

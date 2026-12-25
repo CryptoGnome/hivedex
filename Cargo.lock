@@ -1040,6 +1040,7 @@ dependencies = [
  "axum",
  "hex",
  "hivedex-engine",
+ "hivedex-nft",
  "hivedex-protocol",
  "http-body-util",
  "serde",
@@ -1112,6 +1113,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hivedex-nft"
+version = "0.9.3"
+dependencies = [
+ "blake3",
+ "hex",
+ "hivedex-engine",
+ "hivedex-protocol",
+ "redb",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "hivedex-node"
 version = "0.9.3"
 dependencies = [
@@ -1123,6 +1139,7 @@ dependencies = [
  "hivedex-api",
  "hivedex-engine",
  "hivedex-hive-rpc",
+ "hivedex-nft",
  "hivedex-protocol",
  "reqwest",
  "ripemd",
