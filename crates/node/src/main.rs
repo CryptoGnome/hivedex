@@ -1,4 +1,5 @@
 mod heartbeat;
+mod nft;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -129,6 +130,11 @@ struct Cli {
     /// `HIVEDEX_HIVE_RPC` is not explicitly set (default: true; falls back to built-in defaults).
     #[arg(long, env = "HIVEDEX_BEACON_DISCOVERY", default_value_t = true, action = clap::ArgAction::Set)]
     beacon_discovery: bool,
+
+    /// Also keep the NFT test ledger (ID `hivedex-nft-test`) in its own `nft.redb`, and serve it
+    /// under `/v1/nft/`. Off by default. It never changes HiveDEX's own state or `state_root`.
+    #[arg(long, env = "HIVEDEX_NFT_TEST", default_value_t = false, action = clap::ArgAction::Set)]
+    nft_test: bool,
 }
 
 async fn wait_for_shutdown_signal() {
@@ -512,7 +518,14 @@ async fn main() -> Result<()> {
         info!("sync loop exited cleanly");
     });
 
+    let nft_chain = if cli.nft_test { Some(nft::open(&cli.data_dir)?) } else { None };
+    let nft_handle = nft_chain.clone().map(|chain| {
+        let (eng, hive, lib) = (Arc::clone(&engine), Arc::clone(&rpc), Arc::clone(&chain_lib));
+        tokio::spawn(nft::run(chain, eng, hive, lib, poll_dur, shutdown_tx.subscribe()))
+    });
+
     let state = AppState::new(Arc::clone(&engine), Arc::clone(&chain_lib), ws_tx)
+        .with_nft(nft_chain)
         .with_sync_health(Arc::clone(&sync_health))
         .with_operator_account(operator_account);
 
@@ -579,6 +592,9 @@ async fn main() -> Result<()> {
 
     let _ = sync_handle.await;
     if let Some(h) = heartbeat_handle {
+        let _ = h.await;
+    }
+    if let Some(h) = nft_handle {
         let _ = h.await;
     }
     if let Some(h) = internal_handle {

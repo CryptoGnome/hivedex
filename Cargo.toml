@@ -4,6 +4,7 @@ members = [
   "crates/protocol",
   "crates/engine",
   "crates/hive-rpc",
+  "crates/nft",
   "crates/api",
   "crates/node",
   "crates/mm",
@@ -44,4 +45,5 @@ tempfile = "3.14"
 hivedex-protocol = { path = "crates/protocol" }
 hivedex-engine = { path = "crates/engine" }
 hivedex-hive-rpc = { path = "crates/hive-rpc" }
+hivedex-nft = { path = "crates/nft" }
 hivedex-api = { path = "crates/api" }

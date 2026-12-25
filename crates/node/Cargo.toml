@@ -12,6 +12,7 @@ path = "src/main.rs"
 hivedex-protocol.workspace = true
 hivedex-engine.workspace = true
 hivedex-hive-rpc.workspace = true
+hivedex-nft.workspace = true
 hivedex-api.workspace = true
 axum.workspace = true
 bs58.workspace = true
