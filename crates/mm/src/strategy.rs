@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use hivedex_engine::state::{CandleRecord, HpLaunchState};
 use hivedex_protocol::constants::{
@@ -875,6 +876,41 @@ pub fn quote_combined_bids(
     })
 }
 
+/// Trim bids, best price first within each token, to what `liquid_hive_raw` can actually pay.
+/// Every token's book gets the whole balance: the wallet is shared, and any one of them can be hit.
+pub fn cap_bids_to_hive(bids: &[LimitBidRecord], liquid_hive_raw: u128) -> Vec<LimitBidRecord> {
+    let mut sorted: Vec<&LimitBidRecord> = bids.iter().collect();
+    sorted.sort_by(|a, b| cmp_bid_price_desc(a, b));
+    let mut left_by_token: BTreeMap<&str, u128> = BTreeMap::new();
+    let mut capped = Vec::new();
+    for bid in sorted {
+        let left = left_by_token
+            .entry(bid.token.as_str())
+            .or_insert(liquid_hive_raw);
+        if *left < MIN_INTENT_HIVE_RAW {
+            continue;
+        }
+        let mut bid = bid.clone();
+        if bid.remaining_hive_raw > *left {
+            if bid.total_hive_raw == 0 {
+                continue;
+            }
+            let tokens = U256::from(*left) * U256::from(bid.total_tokens_raw)
+                / U256::from(bid.total_hive_raw);
+            bid.remaining_tokens_raw = u128::try_from(tokens)
+                .unwrap_or(u128::MAX)
+                .min(bid.remaining_tokens_raw);
+            if bid.remaining_tokens_raw == 0 {
+                continue;
+            }
+            bid.remaining_hive_raw = *left;
+        }
+        *left -= bid.remaining_hive_raw;
+        capped.push(bid);
+    }
+    capped
+}
+
 /// Display unit price in HIVE per 1 whole token for a Limit Buy bid.
 pub fn limit_bid_unit_price_hive(bid: &LimitBidRecord) -> f64 {
     if bid.total_tokens_raw == 0 {
@@ -1034,6 +1070,50 @@ mod tests {
         assert!(plan_dumped.bid_rungs.is_empty());
         // Ask ladder still stays active so buyers can replenish our HIVE!
         assert!(!plan_dumped.ask_rungs.is_empty());
+    }
+
+    fn bid(bid_id: u64, token: &str, tokens: u128, hive: u128) -> LimitBidRecord {
+        LimitBidRecord {
+            bid_id,
+            token: token.into(),
+            token_precision: 0,
+            total_tokens_raw: tokens,
+            remaining_tokens_raw: tokens,
+            total_hive_raw: hive,
+            remaining_hive_raw: hive,
+            created_at_unix: 0,
+            expires_at_unix: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn bids_are_capped_to_liquid_hive_best_price_first_per_token() {
+        // PIZZA: 2 HIVE/token then 1 HIVE/token. SWAP has its own book but the same wallet.
+        let bids = [
+            bid(1, "PIZZA", 1_000, 1_000_000),
+            bid(2, "PIZZA", 500, 1_000_000),
+            bid(3, "SWAP", 10, 5_000),
+        ];
+        let capped = cap_bids_to_hive(&bids, 1_200_000);
+        let rows: Vec<(u64, u128, u128)> = capped
+            .iter()
+            .map(|b| (b.bid_id, b.remaining_tokens_raw, b.remaining_hive_raw))
+            .collect();
+        assert_eq!(rows, vec![(2, 500, 1_000_000), (1, 200, 200_000), (3, 10, 5_000)]);
+
+        // A trimmed bid keeps its unit price.
+        assert_eq!(capped[1].total_hive_raw, 1_000_000);
+        assert_eq!(capped[1].total_tokens_raw, 1_000);
+    }
+
+    #[test]
+    fn bids_are_hidden_when_liquid_hive_cannot_pay_the_minimum_trade() {
+        let bids = [bid(1, "PIZZA", 1_000, 10_000)];
+        assert!(cap_bids_to_hive(&bids, MIN_INTENT_HIVE_RAW - 1).is_empty());
+        assert!(cap_bids_to_hive(&bids, 0).is_empty());
+        assert_eq!(cap_bids_to_hive(&bids, MIN_INTENT_HIVE_RAW)[0].remaining_tokens_raw, 10);
+        // Too little HIVE to buy one raw token unit: nothing to offer.
+        assert!(cap_bids_to_hive(&[bid(1, "PIZZA", 1, 10_000)], 5_000).is_empty());
     }
 
     #[test]

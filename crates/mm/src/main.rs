@@ -54,13 +54,15 @@ use crate::ledger::{
     LimitBidRecord, MmLedger, TokenMarketState, TokenProfitAllocation,
 };
 use crate::strategy::{
-    blend_fair_with_market_candles, build_market_ladder_with_context, compute_candle_market_anchor,
+    blend_fair_with_market_candles, cap_bids_to_hive, build_market_ladder_with_context, compute_candle_market_anchor,
     fair_step_limit, build_payout_transfer_payloads, compute_hp_adaptive_fair_price_with_vests,
     compute_twap_buyback_split, compute_twap_slice_hive_raw, limit_bid_unit_price_hive,
     parse_decimal_to_raw, quote_combined_bids, rolling_sell_flow_hive, BidBookMatch, LadderPlan,
     TargetAskRung, STRATEGY_BID_ID_BASE,
 };
 
+/// How long a liquid HIVE reading may back a quote or an intent fill.
+const LIQUID_HIVE_MAX_AGE_SECS: u64 = 60;
 const MAX_HEALTH_PROBE_BYTES: usize = 4 * 1024;
 const MAX_POINTS_RESP_BYTES: usize = 64 * 1024;
 /// Minimum blocks remaining before `claim.expires_block` required to sign a buyback L1 fill.
@@ -447,6 +449,8 @@ struct SharedState {
     last_announce_attempt_unix: RwLock<u64>,
     /// Third-party solver accounts temporarily cooled down after letting a sweep intent expire unfilled.
     sweep_solver_cooldowns: RwLock<BTreeMap<String, u64>>,
+    /// `(liquid L1 HIVE, read at unix secs)`; `None` while unknown.
+    liquid_hive: RwLock<Option<(u128, u64)>>,
     last_poll_unix: AtomicU64,
     ledger: Arc<MmLedger>,
     rpc_client: Client,
@@ -803,6 +807,32 @@ async fn verify_operator_signature(
         return Err((StatusCode::CONFLICT, "replayed request nonce".into()));
     }
     Ok(())
+}
+
+async fn refresh_liquid_hive(st: &SharedState) {
+    let reading = match st.hive.get_account_l1_balances(&st.account).await {
+        Ok((hive_raw, _)) => Some((hive_raw, now_unix_secs())),
+        Err(e) => {
+            warn!(error = %e, "failed to read liquid HIVE balance; not quoting or filling");
+            None
+        }
+    };
+    *st.liquid_hive.write().await = reading;
+}
+
+/// Liquid HIVE not already promised to an unconfirmed intent fill. `None` when it is not known,
+/// in which case nothing may be quoted or paid.
+async fn spendable_hive_raw(st: &SharedState) -> Option<u128> {
+    let (liquid, read_at) = (*st.liquid_hive.read().await)?;
+    if now_unix_secs().saturating_sub(read_at) > LIQUID_HIVE_MAX_AGE_SECS {
+        return None;
+    }
+    let pending = st.ledger.pending_intent_fills().ok()?;
+    Some(
+        pending
+            .iter()
+            .fold(liquid, |left, p| left.saturating_sub(p.hive_spent_raw)),
+    )
 }
 
 /// Collect all active bids for `token` (custom Keychain Limit Buys + live 10-level strategy bid ladder).
@@ -1228,6 +1258,25 @@ async fn quote_handler(
                 )
                     .into_response();
             }
+            let Some(spendable) = spendable_hive_raw(&st).await else {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "ok": false, "error": "Solver HIVE balance unavailable" })),
+                )
+                    .into_response();
+            };
+            if quoted_hive_raw > spendable {
+                let reason = format!(
+                    "Solver lacks liquid HIVE (available {}, quote {})",
+                    format_hive_l1(spendable),
+                    format_hive_l1(quoted_hive_raw),
+                );
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": reason })),
+                )
+                    .into_response();
+            }
             Json(json!({ "ok": true, "quote": m.quote })).into_response()
         }
         Ok(None) => {
@@ -1299,6 +1348,8 @@ async fn list_bids_handler(
         }
     }
 
+    // Never advertise more than the wallet can pay; show nothing while the balance is unknown.
+    let mut all_bids = cap_bids_to_hive(&all_bids, spendable_hive_raw(&st).await.unwrap_or(0));
     all_bids.sort_by(|a, b| {
         let pa = limit_bid_unit_price_hive(a);
         let pb = limit_bid_unit_price_hive(b);
@@ -4904,6 +4955,9 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         return Ok(());
     }
 
+    // Read after the ticks above, which can move HIVE out of this account.
+    refresh_liquid_hive(st).await;
+
     // 2. Fill open 1-click sell intents designated to this solver. Query each allowed token separately at the
     //    API max (200) so a flood of dust intents on one token cannot push real intents out of the window.
     let token_filters: Vec<Option<String>> = if st.allow_all_tokens {
@@ -5166,6 +5220,19 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
             }
         }
 
+        // Checked after the L1 history lookup, so an already-sent transfer is still recorded.
+        let spendable = spendable_hive_raw(st).await;
+        if !spendable.is_some_and(|hive| intent.min_hive <= hive) {
+            warn!(
+                intent_id = intent.intent_id,
+                token = %intent.token,
+                intent_min_hive = %format_hive_l1(intent.min_hive),
+                spendable_raw = ?spendable,
+                "skipping intent: not enough liquid HIVE"
+            );
+            continue;
+        }
+
         if st.dry_run {
             info!(
                 intent_id = intent.intent_id,
@@ -5223,6 +5290,10 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         let tx_id = match st.hive.broadcast_ops_before(&[op], key, Some(latest_head)).await {
             Ok(tx_id) => {
                 st.ledger.finalize_intent_fill(intent.intent_id, &tx_id)?;
+                // No longer pending, so take it off this tick's reading.
+                if let Some((liquid, _)) = st.liquid_hive.write().await.as_mut() {
+                    *liquid = liquid.saturating_sub(intent.min_hive);
+                }
                 tx_id
             }
             Err(e) if e.is::<BroadcastOutcomeUnknown>() => {
@@ -5623,6 +5694,7 @@ async fn main() -> Result<()> {
         last_announce_tokens: RwLock::new(Vec::new()),
         last_announce_attempt_unix: RwLock::new(0),
         sweep_solver_cooldowns: RwLock::new(BTreeMap::new()),
+        liquid_hive: RwLock::new(None),
         last_poll_unix: AtomicU64::new(0),
         ledger,
         rpc_client,
@@ -5900,6 +5972,7 @@ mod tests {
         assert_eq!(eff.circuit_breaker_15m_hive_raw, 15_000);
     }
 
+    #[cfg(unix)]
     #[test]
     fn active_key_file_enforces_permissions_and_overrides_env() {
         use std::os::unix::fs::PermissionsExt;
@@ -6715,5 +6788,225 @@ mod tests {
         );
         assert_eq!(check_to, "hive-swap-fees");
         assert_eq!(ops.len(), 2);
+    }
+
+    /// Mock Hive RPC and HiveDEX node on one local port. `liquid` is the account's L1 balance
+    /// string (`None`: the balance read fails); every broadcast is counted.
+    struct MockChain {
+        liquid: std::sync::Mutex<Option<String>>,
+        intents: Vec<serde_json::Value>,
+        broadcasts: std::sync::atomic::AtomicUsize,
+    }
+
+    async fn mock_hive_rpc(
+        State(chain): State<Arc<MockChain>>,
+        Json(req): Json<serde_json::Value>,
+    ) -> Response {
+        let result = match req["method"].as_str().unwrap_or_default() {
+            "condenser_api.get_accounts" => match chain.liquid.lock().unwrap().clone() {
+                Some(balance) => json!([{ "balance": balance, "hbd_balance": "0.000 HBD" }]),
+                None => return StatusCode::BAD_GATEWAY.into_response(),
+            },
+            "condenser_api.get_dynamic_global_properties" => {
+                let now = hive_tx::format_hive_utc_time(now_unix_secs());
+                json!({
+                    "head_block_number": 1000,
+                    "head_block_id": "000003e8aabbccdd00000000000000000000000000",
+                    "time": now,
+                    "last_irreversible_block_num": 980,
+                })
+            }
+            "condenser_api.get_account_history" => json!([]),
+            "condenser_api.broadcast_transaction_synchronous" => {
+                chain.broadcasts.fetch_add(1, Ordering::SeqCst);
+                json!({})
+            }
+            _ => serde_json::Value::Null,
+        };
+        Json(json!({ "jsonrpc": "2.0", "id": 1, "result": result })).into_response()
+    }
+
+    async fn mock_state(
+        liquid: Option<&str>,
+        intent_min_hive: &[u128],
+    ) -> (Arc<SharedState>, Arc<MockChain>, tempfile::TempDir) {
+        use sha2::Digest;
+        let chain = Arc::new(MockChain {
+            liquid: std::sync::Mutex::new(liquid.map(str::to_string)),
+            intents: intent_min_hive
+                .iter()
+                .enumerate()
+                .map(|(i, min_hive)| {
+                    serde_json::to_value(IntentRecord {
+                        intent_id: i as u64 + 1,
+                        seller: "alice".into(),
+                        token: "PIZZA".into(),
+                        sell_amount: 1_000,
+                        min_hive: *min_hive,
+                        solver: "mmbot".into(),
+                        fee_to: None,
+                        fee_bps: 0,
+                        created_block: 990,
+                        expiry_block: 1_100,
+                        status: hivedex_engine::IntentStatus::Open,
+                    })
+                    .unwrap()
+                })
+                .collect(),
+            broadcasts: Default::default(),
+        });
+        let router = Router::new()
+            .route("/", post(mock_hive_rpc))
+            .route(
+                "/v1/status",
+                get(|| async { Json(json!({ "synced_block": 980, "blocks_behind": 0 })) }),
+            )
+            .route(
+                "/v1/intents",
+                get(|State(c): State<Arc<MockChain>>| async move {
+                    Json(json!({ "intents": c.intents }))
+                }),
+            )
+            .with_state(chain.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(MmLedger::open(dir.path()).unwrap());
+        // 10 HIVE per 1 PIZZA (3 decimals), for up to 100 PIZZA.
+        ledger
+            .insert_limit_bid("PIZZA".into(), 3, 100_000, 1_000_000, 0, u64::MAX)
+            .unwrap();
+        let mut key_bytes = vec![0x80u8];
+        key_bytes.extend_from_slice(&[0x11; 32]);
+        let check = sha2::Sha256::digest(sha2::Sha256::digest(&key_bytes));
+        key_bytes.extend_from_slice(&check[..4]);
+        let active_key = HivePrivateKey::from_wif(&bs58::encode(key_bytes).into_string()).unwrap();
+
+        let st = Arc::new(SharedState {
+            account: "mmbot".into(),
+            config_path: None,
+            config_mtime: RwLock::new(None),
+            markets: RwLock::new(BTreeMap::new()),
+            toml_market_symbols: RwLock::new(BTreeSet::new()),
+            disabled_market_symbols: RwLock::new(BTreeSet::new()),
+            static_allowed_tokens: BTreeSet::new(),
+            allowed_tokens: RwLock::new(BTreeSet::from(["PIZZA".to_string()])),
+            allow_all_tokens: false,
+            fund_allowlist: BTreeSet::new(),
+            curve_enabled: false,
+            limit_bids_enabled: true,
+            buyback: None,
+            fee_sweeper: None,
+            profit_split: None,
+            dry_run: false,
+            auto_list_new_tokens: false,
+            auto_seed_hive_raw: 0,
+            auto_refund_failed_fills: false,
+            solver_url: String::new(),
+            global_max_single_buy_hive_raw: 0,
+            global_daily_cap_hive_raw: 0,
+            live_ladders: RwLock::new(BTreeMap::new()),
+            token_precisions: RwLock::new(BTreeMap::new()),
+            hive_per_mvests_cache: RwLock::new(None),
+            last_fund_scan_unix: RwLock::new(0),
+            fund_backfill_done: AtomicBool::new(false),
+            last_refund_scan_unix: RwLock::new(0),
+            last_token_sync_unix: RwLock::new(0),
+            last_dist_attempt_unix: RwLock::new(0),
+            last_l2_fee_sweep_unix: RwLock::new(0),
+            last_hive_forward_unix: RwLock::new(0),
+            last_announce_tokens: RwLock::new(Vec::new()),
+            last_announce_attempt_unix: RwLock::new(0),
+            sweep_solver_cooldowns: RwLock::new(BTreeMap::new()),
+            liquid_hive: RwLock::new(None),
+            last_poll_unix: AtomicU64::new(0),
+            ledger,
+            rpc_client: Client::new(),
+            hivedex_rpc_url: url.clone(),
+            hive: HiveBroadcaster::new(vec![url]).unwrap(),
+            active_key: Some(active_key),
+            auth_key_cache: RwLock::new(None),
+        });
+        (st, chain, dir)
+    }
+
+    async fn body_json(resp: Response) -> (StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// Quote a sale of `sell_amount` raw PIZZA (10 HIVE per whole token).
+    async fn quote(st: &Arc<SharedState>, sell_amount: u128) -> (StatusCode, serde_json::Value) {
+        let q = QuoteQuery {
+            token: Some("PIZZA".into()),
+            sell_amount: Some(sell_amount.to_string()),
+        };
+        body_json(quote_handler(State(st.clone()), Query(q)).await).await
+    }
+
+    async fn bids(st: &Arc<SharedState>) -> serde_json::Value {
+        let q = BidsQuery { token: None };
+        body_json(list_bids_handler(State(st.clone()), Query(q)).await).await.1["bids"].clone()
+    }
+
+    #[tokio::test]
+    async fn quotes_and_bids_never_exceed_liquid_hive() {
+        let (st, _chain, _dir) = mock_state(Some("0.706 HIVE"), &[]).await;
+        poll_once(&st).await.unwrap();
+
+        let (status, v) = quote(&st, 1_000).await; // 10.000 HIVE
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("liquid HIVE"), "{v}");
+        assert_eq!(quote(&st, 70).await.0, StatusCode::OK); // 0.700 HIVE
+
+        let listed = bids(&st).await;
+        assert_eq!(listed[0]["remaining_hive_raw"], "706");
+        assert_eq!(listed[0]["remaining_tokens_raw"], "70");
+    }
+
+    #[tokio::test]
+    async fn quotes_and_bids_are_withheld_while_the_balance_is_unknown() {
+        let (st, _chain, _dir) = mock_state(None, &[]).await;
+        poll_once(&st).await.unwrap();
+        assert_eq!(quote(&st, 70).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(bids(&st).await, json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_stale_balance_reading_is_not_quoted_against() {
+        let (st, _chain, _dir) = mock_state(Some("50.000 HIVE"), &[]).await;
+        let old = now_unix_secs() - LIQUID_HIVE_MAX_AGE_SECS - 1;
+        *st.liquid_hive.write().await = Some((50_000, old));
+        assert_eq!(spendable_hive_raw(&st).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_intent_above_liquid_hive_is_never_signed_or_charged() {
+        let (st, chain, _dir) = mock_state(Some("0.706 HIVE"), &[9_000]).await;
+        poll_once(&st).await.unwrap();
+        assert_eq!(chain.broadcasts.load(Ordering::SeqCst), 0);
+        assert!(st.ledger.pending_intent_fills().unwrap().is_empty());
+        assert_eq!(st.ledger.daily_spent_hive(&now_utc_date()).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn no_intent_is_signed_while_the_balance_is_unknown() {
+        let (st, chain, _dir) = mock_state(None, &[9_000]).await;
+        poll_once(&st).await.unwrap();
+        assert_eq!(chain.broadcasts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_affordable_intent_is_still_paid_and_its_hive_is_not_promised_twice() {
+        // The mock never confirms the broadcast, so the first fill stays pending and must keep
+        // its HIVE reserved against the second intent and against new quotes.
+        let (st, chain, _dir) = mock_state(Some("15.000 HIVE"), &[9_000, 9_000]).await;
+        poll_once(&st).await.unwrap();
+        assert_eq!(chain.broadcasts.load(Ordering::SeqCst), 1);
+        assert_eq!(spendable_hive_raw(&st).await, Some(6_000));
+        assert_eq!(quote(&st, 1_000).await.0, StatusCode::BAD_REQUEST);
     }
 }
