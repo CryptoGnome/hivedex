@@ -162,35 +162,18 @@ pub struct MarketFileConfig {
     /// Optional absolute ceiling price in HIVE/token (0 = no extra static cap beyond circulating budget cap).
     #[serde(default)]
     pub max_price_hive: Option<f64>,
-    /// Paced buying: share of the remaining HIVE budget to spend per day, in bps, released evenly
-    /// (500 = 5%). Off when absent or 0. See [`PacedConfig`].
+    /// Balance pricing: our price falls by about this many percent for every 1% of the HIVE budget
+    /// spent, and rises the same way with sales. Clamped to 1..=10; off when absent or 0. While on,
+    /// trades of others, the curation floor and `min_price_hive` do not move our price.
     #[serde(default)]
-    pub paced_daily_bps: Option<u16>,
-    /// Paced buying: the most our own price may move per day, in bps (default 500 = 5%).
+    pub balance_price_power: Option<f64>,
+    /// Never offer a batch of tokens for less than the bot paid for it (plus `min_spread_bps`).
     #[serde(default)]
-    pub paced_max_slide_bps: Option<u16>,
+    pub sell_only_at_profit: bool,
 }
 
 fn default_zero_str() -> String {
     "0".into()
-}
-
-/// Paced buying for one market, for tokens whose emissions far outweigh the bot's budget.
-///
-/// The bot releases `daily_bps` of its remaining HIVE evenly over the day instead of buying whatever
-/// is sold to it. While sellers use that up its price falls, while they do not it recovers, by at
-/// most `max_slide_bps` a day. Trades on the market, mostly the bot's own, do not move this price.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PacedConfig {
-    pub daily_bps: u16,
-    pub max_slide_bps: u16,
-}
-
-impl PacedConfig {
-    pub fn new(daily_bps: Option<u16>, max_slide_bps: Option<u16>) -> Option<Self> {
-        let daily_bps = daily_bps.filter(|b| *b > 0)?.min(5_000);
-        Some(Self { daily_bps, max_slide_bps: max_slide_bps.unwrap_or(500).min(2_000) })
-    }
 }
 
 /// Validated, resolved strategy parameters for a single HiveDEX token market.
@@ -219,7 +202,8 @@ pub struct ResolvedMarketConfig {
     pub hp_floor_discount_ratio: f64,
     pub min_price_hive: f64,
     pub max_price_hive: f64,
-    pub paced: Option<PacedConfig>,
+    pub balance_price_power: Option<f64>,
+    pub sell_only_at_profit: bool,
 }
 
 impl ResolvedMarketConfig {
@@ -322,7 +306,11 @@ impl ResolvedMarketConfig {
                 .max_price_hive
                 .filter(|p| p.is_finite() && *p > 0.0)
                 .unwrap_or(0.0),
-            paced: PacedConfig::new(entry.paced_daily_bps, entry.paced_max_slide_bps),
+            balance_price_power: entry
+                .balance_price_power
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .map(|p| p.clamp(1.0, 10.0)),
+            sell_only_at_profit: entry.sell_only_at_profit,
         })
     }
 }
