@@ -1138,6 +1138,26 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Response {
     .into_response()
 }
 
+async fn spendable_solver_hive(st: &SharedState) -> Result<u128> {
+    // Keep a slow L1 endpoint from consuming the full HTTP quote deadline
+    // or delaying an intent payout indefinitely.
+    let (liquid_hive_raw, _) = tokio::time::timeout(
+        Duration::from_secs(3),
+        st.hive.get_account_l1_balances(&st.account),
+    )
+    .await
+    .context("timed out checking solver HIVE balance")??;
+    let now = now_unix_secs();
+    let pending = st.ledger.pending_intent_fills()?;
+    // Older unresolved markers still prevent duplicate fills, but their transactions
+    // can no longer land. Any settled debit is reflected in the live balance.
+    let reserved = pending
+        .iter()
+        .filter(|fill| now < fill.since_unix.saturating_add(hive_tx::PENDING_SETTLE_SECS))
+        .fold(0u128, |total, fill| total.saturating_add(fill.hive_spent_raw));
+    Ok(liquid_hive_raw.saturating_sub(reserved))
+}
+
 async fn quote_handler(
     State(st): State<Arc<SharedState>>,
     Query(q): Query<QuoteQuery>,
@@ -1228,6 +1248,26 @@ async fn quote_handler(
                 )
                     .into_response();
             }
+            if !st.dry_run {
+                match spendable_solver_hive(&st).await {
+                    Ok(available) if available >= quoted_hive_raw => {}
+                    Ok(_) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "ok": false, "error": "Insufficient solver HIVE for this quote" })),
+                        )
+                            .into_response();
+                    }
+                    Err(error) => {
+                        warn!(%error, "unable to verify solver HIVE balance for quote");
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "ok": false, "error": "Solver HIVE balance unavailable" })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
             Json(json!({ "ok": true, "quote": m.quote })).into_response()
         }
         Ok(None) => {
@@ -1267,6 +1307,37 @@ async fn quote_handler(
     }
 }
 
+/// Cap each token's advertised depth at the shared wallet's current spendable HIVE.
+/// Separate book requests are snapshots, and do not reserve funds.
+fn funded_bid_depth(bids: Vec<LimitBidRecord>, available: u128) -> Vec<LimitBidRecord> {
+    let mut remaining_by_token = BTreeMap::new();
+    let mut funded = Vec::new();
+    for mut bid in bids {
+        let remaining = remaining_by_token
+            .entry(bid.token.clone())
+            .or_insert(available);
+        let budget = bid.remaining_hive_raw.min(*remaining);
+        if budget < MIN_INTENT_HIVE_RAW || bid.total_hive_raw == 0 || bid.total_tokens_raw == 0 {
+            continue;
+        }
+        let tokens = U256::from(budget) * U256::from(bid.total_tokens_raw)
+            / U256::from(bid.total_hive_raw);
+        let tokens = u128::try_from(tokens.min(U256::from(bid.remaining_tokens_raw)))
+            .expect("capped at a u128 balance");
+        let hive = U256::from(tokens) * U256::from(bid.total_hive_raw)
+            / U256::from(bid.total_tokens_raw);
+        let hive = u128::try_from(hive).expect("capped by the HIVE budget");
+        if hive < MIN_INTENT_HIVE_RAW {
+            continue;
+        }
+        bid.remaining_tokens_raw = tokens;
+        bid.remaining_hive_raw = hive;
+        *remaining -= hive;
+        funded.push(bid);
+    }
+    funded
+}
+
 async fn list_bids_handler(
     State(st): State<Arc<SharedState>>,
     Query(q): Query<BidsQuery>,
@@ -1304,6 +1375,19 @@ async fn list_bids_handler(
         let pb = limit_bid_unit_price_hive(b);
         pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
     });
+    if !st.dry_run && !all_bids.is_empty() {
+        match spendable_solver_hive(&st).await {
+            Ok(available) => all_bids = funded_bid_depth(all_bids, available),
+            Err(error) => {
+                warn!(%error, "unable to verify solver HIVE balance for bid depth");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "ok": false, "error": "Solver HIVE balance unavailable" })),
+                )
+                    .into_response();
+            }
+        }
+    }
     let views: Vec<PublicBidView> = all_bids
         .iter()
         .map(|b| PublicBidView::from_record(&st.account, b))
@@ -4963,6 +5047,7 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
 
     // Track tokens that already filled 1 strategy-ladder intent this tick so the ladder/skew/circuit breaker recomputes before another fill.
     let mut filled_strategy_tokens: BTreeSet<String> = BTreeSet::new();
+    let mut remaining_tick_hive = u128::MAX;
 
     for intent in open_intents {
         if !is_token_allowed(st, &intent.token).await {
@@ -5181,6 +5266,26 @@ async fn poll_once(st: &Arc<SharedState>) -> Result<()> {
         let Some(key) = st.active_key.as_ref() else {
             continue;
         };
+
+        let available = match spendable_solver_hive(st).await {
+            Ok(available) => available.min(remaining_tick_hive),
+            Err(error) => {
+                warn!(%error, "pausing solver fills: unable to verify HIVE balance");
+                break;
+            }
+        };
+        if intent.min_hive > available {
+            warn!(
+                intent_id = intent.intent_id,
+                required = intent.min_hive,
+                available,
+                "skipping intent: insufficient spendable HIVE"
+            );
+            continue;
+        }
+        // Do not spend the same balance twice even if a subsequent RPC read
+        // has not yet observed this tick's outgoing transfer.
+        remaining_tick_hive = available - intent.min_hive;
 
         info!(
             intent_id = intent.intent_id,
@@ -5718,6 +5823,32 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use hivedex_engine::challenge_response_hash;
+
+    #[test]
+    fn bid_books_hide_unfunded_depth_and_preserve_prices() {
+        let bid = |id, token: &str| LimitBidRecord {
+            bid_id: id,
+            token: token.to_string(),
+            token_precision: 0,
+            total_tokens_raw: 100,
+            remaining_tokens_raw: 100,
+            total_hive_raw: 1_000,
+            remaining_hive_raw: 1_000,
+            created_at_unix: 0,
+            expires_at_unix: 60,
+        };
+        let bids = vec![bid(1, "SWAP"), bid(2, "SWAP"), bid(3, "MINER")];
+        assert!(funded_bid_depth(bids.clone(), 99).is_empty());
+
+        let funded = funded_bid_depth(bids, 1_174);
+        assert_eq!(funded.len(), 3);
+        assert_eq!(funded[0].remaining_hive_raw, 1_000);
+        assert_eq!(funded[1].remaining_hive_raw, 170);
+        assert_eq!(funded[1].remaining_tokens_raw, 17);
+        assert_eq!(funded[1].total_hive_raw, 1_000);
+        assert_eq!(funded[1].total_tokens_raw, 100);
+        assert_eq!(funded[2].remaining_hive_raw, 1_000);
+    }
 
     // Ways the price tolerance could go wrong: it still refuses a sell our own quote just missed, pays a sell far
     // above the bid, pays more than a custom Limit Bid allows, rounds up in the seller's favour, or overflows.
