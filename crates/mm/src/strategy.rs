@@ -262,6 +262,66 @@ pub fn progressive_rung_weights(levels: usize, power: f64) -> Vec<f64> {
     raw.into_iter().map(|w| w / total).collect()
 }
 
+/// Most of a paced market's daily HIVE that may be saved up while nobody sells: 4 hours' worth.
+const PACED_SAVED_DAY_SHARE: f64 = 4.0 / 24.0;
+/// Longest gap that may move a paced price, so an outage does not make it jump.
+const PACED_MAX_PRICE_GAP_SECS: u64 = 300;
+
+/// Bring a paced market's allowance and price up to `now`. Does nothing for other markets.
+///
+/// Less than half an hour's HIVE left means sellers outrun the pace: the price falls. More than
+/// three quarters of the most that can be saved means they do not: it recovers, but never past the
+/// cheapest outside ask.
+pub fn advance_paced_state(
+    cfg: &ResolvedMarketConfig,
+    st: &mut TokenMarketState,
+    best_external_ask_hive: Option<f64>,
+    now_unix: u64,
+) {
+    let Some(paced) = cfg.paced else {
+        return;
+    };
+    let remaining = cfg.hive_budget_raw.saturating_sub(st.net_hive_spent_raw) as f64;
+    let daily = remaining * f64::from(paced.daily_bps) / 10_000.0;
+    let most_saved = daily * PACED_SAVED_DAY_SHARE;
+    if st.paced.updated_unix == 0 {
+        st.paced.allowance_raw = daily / 24.0;
+        st.paced.updated_unix = now_unix;
+        return;
+    }
+    let elapsed = now_unix.saturating_sub(st.paced.updated_unix);
+    st.paced.updated_unix = st.paced.updated_unix.max(now_unix);
+    let saved = Some(st.paced.allowance_raw).filter(|a| a.is_finite()).unwrap_or(0.0).max(0.0);
+    st.paced.allowance_raw = (saved + daily * (elapsed as f64) / 86_400.0).min(most_saved);
+
+    let days = (elapsed.min(PACED_MAX_PRICE_GAP_SECS) as f64) / 86_400.0;
+    let kept = (1.0 - f64::from(paced.max_slide_bps) / 10_000.0).powf(days);
+    let fair = st.fair_price_hive;
+    if st.paced.allowance_raw < daily / 48.0 {
+        st.fair_price_hive = fair * kept;
+    } else if st.paced.allowance_raw > most_saved * 0.75 {
+        let ceiling = best_external_ask_hive
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(f64::INFINITY);
+        st.fair_price_hive = (fair / kept).min(ceiling).max(fair);
+    }
+}
+
+/// Take a fill off a paced market's allowance (never below zero).
+pub fn charge_paced_allowance(st: &mut TokenMarketState, hive_raw: u128) {
+    st.paced.allowance_raw = (st.paced.allowance_raw - hive_raw as f64).max(0.0);
+}
+
+/// HIVE the bid ladder may offer now: the remaining budget, or a paced market's allowance.
+fn biddable_hive_raw(cfg: &ResolvedMarketConfig, st: &TokenMarketState) -> u128 {
+    let remaining = cfg.hive_budget_raw.saturating_sub(st.net_hive_spent_raw);
+    if cfg.paced.is_none() {
+        return remaining;
+    }
+    let allowance = Some(st.paced.allowance_raw).filter(|a| a.is_finite()).unwrap_or(0.0);
+    remaining.min(allowance as u128) // a negative float converts to 0
+}
+
 /// Build the full 10-level Avellaneda-Stoikov + Velocity/Volatility Bid & Ask Ladder for one token.
 #[cfg(test)]
 pub fn build_market_ladder(
@@ -378,8 +438,9 @@ pub fn build_market_ladder_with_context(
     let weights = progressive_rung_weights(cfg.ladder_levels, cfg.size_curve_power);
 
     // 3. Build 10-Level Bid Ladder (Green Bids)
+    let biddable_raw = biddable_hive_raw(cfg, st);
     let mut bid_rungs = Vec::new();
-    if cfg.post_bid_ladder && !circuit_breaker_active && remaining_hive_budget_raw >= MIN_INTENT_HIVE_RAW {
+    if cfg.post_bid_ladder && !circuit_breaker_active && biddable_raw >= MIN_INTENT_HIVE_RAW {
         let mut allocated_hive: u128 = 0;
         for (i, (&off_bps, &w)) in offsets.iter().zip(weights.iter()).enumerate() {
             if off_bps >= 9_500 {
@@ -400,11 +461,11 @@ pub fn build_market_ladder_with_context(
             if bid_price <= 0.0 || !bid_price.is_finite() {
                 continue;
             }
-            let avail_hive = remaining_hive_budget_raw.saturating_sub(allocated_hive);
+            let avail_hive = biddable_raw.saturating_sub(allocated_hive);
             if avail_hive < MIN_INTENT_HIVE_RAW {
                 break;
             }
-            let raw_hive = (((remaining_hive_budget_raw as f64) * w).floor() as u128).max(MIN_INTENT_HIVE_RAW);
+            let raw_hive = (((biddable_raw as f64) * w).floor() as u128).max(MIN_INTENT_HIVE_RAW);
             let rung_hive = raw_hive
                 .min(avail_hive)
                 .min(if cfg.max_single_buy_hive_raw > 0 {
@@ -960,7 +1021,7 @@ pub fn parse_decimal_to_raw(s: &str, precision: u8) -> Result<u128, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{MarketFileConfig, StrategyDefaults};
+    use crate::config::{MarketFileConfig, PacedConfig, StrategyDefaults};
 
     fn test_cfg() -> ResolvedMarketConfig {
         let entry = MarketFileConfig {
@@ -986,6 +1047,8 @@ mod tests {
             hp_floor_discount_ratio: None,
             min_price_hive: None,
             max_price_hive: None,
+            paced_daily_bps: None,
+            paced_max_slide_bps: None,
         };
         ResolvedMarketConfig::from_file_entry(&entry, &StrategyDefaults::default()).unwrap()
     }
@@ -1022,6 +1085,7 @@ mod tests {
             pending_profit_hive_raw: 0,
             compounded_profit_hive_raw: 0,
             swept_profit_hive_raw: 0,
+            paced: Default::default(),
         };
         // Balanced: 10,000 TOK (= 100 HIVE) + 100 HIVE budget => inventory_ratio = 0.50, 0 skew
         let plan_calm = build_market_ladder(&cfg, &balanced, 3, 10_000_000, &[0.01, 0.01], 1000);
@@ -1047,6 +1111,7 @@ mod tests {
             pending_profit_hive_raw: 0,
             compounded_profit_hive_raw: 0,
             swept_profit_hive_raw: 0,
+            paced: Default::default(),
         };
         let plan_stressed =
             build_market_ladder(&cfg, &stressed, 3, 10_000_000, &[0.01, 0.009, 0.0085, 0.0095], 1000);
@@ -1130,6 +1195,7 @@ mod tests {
             pending_profit_hive_raw: 0,
             compounded_profit_hive_raw: 0,
             swept_profit_hive_raw: 0,
+            paced: Default::default(),
         };
         let plan = build_market_ladder(&cfg, &st, 3, 10_000_000, &[0.01], 1000);
         // Sweep 1,500 TOK across the top rungs
@@ -1506,6 +1572,7 @@ mod tests {
             pending_profit_hive_raw: 0,
             compounded_profit_hive_raw: 0,
             swept_profit_hive_raw: 0,
+            paced: Default::default(),
         };
         let plan = build_market_ladder_with_context(
             &cfg,
@@ -1561,6 +1628,7 @@ mod tests {
             pending_profit_hive_raw: 0,
             compounded_profit_hive_raw: 0,
             swept_profit_hive_raw: 0,
+            paced: Default::default(),
         };
         let entry = |token_budget: &str| MarketFileConfig {
             symbol: "JIMMY".into(),
@@ -1585,6 +1653,8 @@ mod tests {
             hp_floor_discount_ratio: None,
             min_price_hive: None,
             max_price_hive: None,
+            paced_daily_bps: None,
+            paced_max_slide_bps: None,
         };
         let resolve = |tb: &str| ResolvedMarketConfig::from_file_entry(&entry(tb), &StrategyDefaults::default());
         let asks = |cfg: &ResolvedMarketConfig, precision: u8| {
@@ -1623,5 +1693,167 @@ mod tests {
         let mut auto = capped.clone();
         auto.token_budget_str = "0".into();
         assert!(asks(&auto, 3) > 2_500_000);
+    }
+
+    // --- Paced buying: every way it could fail, one check each ---
+    //  1. nonstop selling drains the budget faster than the daily share
+    //  2. an allowance saved up while quiet or offline is spent in one burst
+    //  3. an outage makes the price jump
+    //  4. the price falls faster than its limit, falls with no sellers, or never recovers
+    //  5. the price climbs past the cheapest outside ask
+    //  6. state saved by an earlier release no longer loads
+    //  7. a market without the setting behaves differently
+    //  8. a clock that steps back, or a damaged value, frees up extra HIVE
+    //  9. a leftover below the minimum trade is offered, or blocks later bids
+    // 10. a careless setting (0 or far too high) is taken literally
+    // (That a real fill is charged, and that our own trades do not move the price, is checked
+    // through `poll_once` in main.rs.)
+
+    const T0: u64 = 1_800_000_000;
+
+    fn paced_cfg() -> ResolvedMarketConfig {
+        ResolvedMarketConfig {
+            hive_budget_raw: 1_000_000,
+            paced: PacedConfig::new(Some(500), Some(500)),
+            ..test_cfg()
+        }
+    }
+
+    fn paced_state(cfg: &ResolvedMarketConfig) -> TokenMarketState {
+        let mut st: TokenMarketState = serde_json::from_str(
+            r#"{"fair_price_hive":0.1,"net_hive_spent_raw":0,"circuit_breaker_until_unix":0}"#,
+        )
+        .unwrap();
+        advance_paced_state(cfg, &mut st, None, T0);
+        st
+    }
+
+    fn bid_total(cfg: &ResolvedMarketConfig, st: &TokenMarketState, now: u64) -> u128 {
+        build_market_ladder(cfg, st, 3, 0, &[], now).bid_rungs.iter().map(|b| b.total_hive_raw).sum()
+    }
+
+    /// Buy everything on offer, the way `poll_once` charges a fill.
+    fn sell_all(cfg: &ResolvedMarketConfig, st: &mut TokenMarketState, now: u64) -> u128 {
+        let spent = bid_total(cfg, st, now);
+        st.net_hive_spent_raw += spent;
+        charge_paced_allowance(st, spent);
+        spent
+    }
+
+    #[test]
+    fn paced_budget_survives_thirty_days_of_nonstop_selling() {
+        let cfg = paced_cfg();
+        let mut st = paced_state(&cfg);
+        for day in 0..30u64 {
+            let left = cfg.hive_budget_raw - st.net_hive_spent_raw;
+            let fair = st.fair_price_hive;
+            let mut spent = 0;
+            for minute in 1..=1_440u64 {
+                let now = T0 + (day * 1_440 + minute) * 60;
+                advance_paced_state(&cfg, &mut st, None, now);
+                spent += sell_all(&cfg, &mut st, now);
+            }
+            // The first day also spends the opening hour's allowance.
+            assert!(spent <= left * 53 / 1_000, "day {day}: spent {spent} of {left}");
+            assert!(spent >= left * 45 / 1_000, "day {day}: sellers got only {spent} of {left}");
+            let kept = st.fair_price_hive / fair;
+            assert!((0.9499..0.96).contains(&kept), "day {day}: price kept {kept}");
+        }
+        let left = cfg.hive_budget_raw - st.net_hive_spent_raw;
+        println!("after 30 days of nonstop selling: {left} of 1000000 left, price {:.4} from 0.1", st.fair_price_hive);
+        assert!(left > 200_000);
+    }
+
+    #[test]
+    fn paced_quiet_time_or_an_outage_saves_up_at_most_four_hours_and_does_not_move_the_price_far() {
+        let cfg = paced_cfg();
+        let mut st = paced_state(&cfg);
+        sell_all(&cfg, &mut st, T0);
+        let left = cfg.hive_budget_raw - st.net_hive_spent_raw;
+        let fair = st.fair_price_hive;
+        advance_paced_state(&cfg, &mut st, None, T0 + 10 * 86_400);
+        assert!(bid_total(&cfg, &st, T0 + 10 * 86_400) <= left * 5 / 100 / 6);
+        assert!((st.fair_price_hive / fair - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn paced_price_holds_while_sellers_keep_pace_and_recovers_when_they_stop() {
+        let cfg = paced_cfg();
+        let mut st = paced_state(&cfg);
+        // Two hours of allowance waiting: neither ahead nor behind.
+        st.paced.allowance_raw = 4_000.0;
+        advance_paced_state(&cfg, &mut st, None, T0 + 60);
+        assert_eq!(st.fair_price_hive, 0.1);
+        for minute in 2..=1_440 {
+            advance_paced_state(&cfg, &mut st, None, T0 + minute * 60);
+        }
+        assert!(st.fair_price_hive > 0.1 && st.fair_price_hive < 0.1 / 0.95 + 1e-9);
+    }
+
+    #[test]
+    fn paced_price_never_climbs_past_the_cheapest_outside_ask() {
+        let cfg = paced_cfg();
+        let mut st = paced_state(&cfg);
+        for minute in 1..=20 * 1_440 {
+            advance_paced_state(&cfg, &mut st, Some(0.11), T0 + minute * 60);
+        }
+        assert!(st.fair_price_hive <= 0.11, "{}", st.fair_price_hive);
+        // An ask far below our price must not drag it down either.
+        let fair = st.fair_price_hive;
+        advance_paced_state(&cfg, &mut st, Some(0.000_001), T0 + 21 * 86_400);
+        assert_eq!(st.fair_price_hive, fair);
+    }
+
+    #[test]
+    fn paced_state_of_an_earlier_release_loads_and_a_market_without_the_setting_is_unchanged() {
+        let old = r#"{"fair_price_hive":0.1,"net_hive_spent_raw":0,"circuit_breaker_until_unix":0}"#;
+        let mut st: TokenMarketState = serde_json::from_str(old).unwrap();
+        let cfg = ResolvedMarketConfig { hive_budget_raw: 1_000_000, ..test_cfg() };
+        assert!(cfg.paced.is_none(), "must be off unless the operator turns it on");
+        let before = serde_json::to_string(&st).unwrap();
+        advance_paced_state(&cfg, &mut st, None, T0);
+        charge_paced_allowance(&mut st, 0);
+        assert_eq!(serde_json::to_string(&st).unwrap(), before);
+        // The whole budget still backs the ladder, up to the per-buy limit of each rung.
+        assert!(bid_total(&cfg, &st, T0) > 300_000);
+    }
+
+    #[test]
+    fn paced_bad_clock_or_damaged_state_never_frees_extra_hive() {
+        let cfg = paced_cfg();
+        let mut st = paced_state(&cfg);
+        sell_all(&cfg, &mut st, T0);
+        advance_paced_state(&cfg, &mut st, None, T0 - 86_400);
+        assert!(bid_total(&cfg, &st, T0) < 100);
+        for bad in [f64::NAN, f64::INFINITY, -5_000.0] {
+            st.paced.allowance_raw = bad;
+            assert_eq!(bid_total(&cfg, &st, T0), 0);
+            advance_paced_state(&cfg, &mut st, None, T0 + 1);
+            assert!(st.paced.allowance_raw.is_finite() && st.paced.allowance_raw < 100.0);
+        }
+        // An allowance larger than what is left of the budget cannot be spent.
+        st.paced.allowance_raw = 1e12;
+        st.net_hive_spent_raw = cfg.hive_budget_raw - 500;
+        assert!(bid_total(&cfg, &st, T0) <= 500);
+    }
+
+    #[test]
+    fn paced_dust_is_not_offered_and_builds_up_to_a_bid() {
+        let cfg = paced_cfg();
+        let mut st = paced_state(&cfg);
+        st.paced.allowance_raw = 99.0;
+        assert_eq!(bid_total(&cfg, &st, T0), 0);
+        advance_paced_state(&cfg, &mut st, None, T0 + 60);
+        assert!(bid_total(&cfg, &st, T0 + 60) >= 100);
+    }
+
+    #[test]
+    fn paced_settings_are_clamped_and_zero_means_off() {
+        assert!(PacedConfig::new(None, Some(500)).is_none());
+        assert!(PacedConfig::new(Some(0), Some(500)).is_none());
+        let wild = PacedConfig::new(Some(60_000), Some(60_000)).unwrap();
+        assert_eq!((wild.daily_bps, wild.max_slide_bps), (5_000, 2_000));
+        let plain = PacedConfig::new(Some(500), None).unwrap();
+        assert_eq!((plain.daily_bps, plain.max_slide_bps), (500, 500));
     }
 }

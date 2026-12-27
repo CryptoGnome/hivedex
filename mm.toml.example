@@ -51,6 +51,13 @@ circuit_breaker_15m_hive = "12.500"  # Pause buys for 5m if >12.5 HIVE dumped in
 post_ask_ladder = true
 post_bid_ladder = true
 
+# Optional paced buying (per market, off by default), for tokens with emissions far above your budget:
+# releases a share of the REMAINING budget evenly over the day instead of buying all that is sold, so
+# the budget lasts. While sellers use it up the bot's price falls, while they do not it recovers;
+# trades on the market do not move it. At most 4 hours' worth is saved up. All other caps still apply.
+# paced_daily_bps = 500            # 5% of the remaining budget per day (0 or absent = off)
+# paced_max_slide_bps = 500        # Price moves at most 5% per day (default 500)
+
 # Optional HP-Delegation Fair Launch adaptive pricing:
 # Dynamically updates fair price every poll cycle from live delegated HP,
 # exact curve daily emissions, circulating supply, and remaining HIVE budget.

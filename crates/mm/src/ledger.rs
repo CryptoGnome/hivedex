@@ -193,6 +193,18 @@ pub struct TokenMarketState {
     /// Cumulative realized profit (raw HIVE) swept externally (buyback + operator fee accounts).
     #[serde(default)]
     pub swept_profit_hive_raw: u128,
+    /// Paced buying state (unused unless the market sets `paced_daily_bps`).
+    #[serde(default)]
+    pub paced: PacedState,
+}
+
+/// How much a paced market may spend right now.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PacedState {
+    /// Released, unspent HIVE in raw units. Fractional: one 3 s poll releases about 1 raw unit.
+    pub allowance_raw: f64,
+    /// When the allowance and price were last brought up to date (0 = never).
+    pub updated_unix: u64,
 }
 
 /// Crash-safe embedded `redb` anti-double-pay ledger, Limit Buy book & isolated per-token MM state.
@@ -467,6 +479,7 @@ impl MmLedger {
             pending_profit_hive_raw: 0,
             compounded_profit_hive_raw: 0,
             swept_profit_hive_raw: 0,
+            paced: PacedState::default(),
         };
         self.save_token_state(token, &fresh)?;
         Ok(fresh)
@@ -519,6 +532,7 @@ impl MmLedger {
                 pending_profit_hive_raw: 0,
                 compounded_profit_hive_raw: 0,
                 swept_profit_hive_raw: 0,
+                paced: PacedState::default(),
             });
             st.extra_hive_budget_raw = st.extra_hive_budget_raw.saturating_add(hive_raw);
             let encoded = serde_json::to_string(&st)?;
@@ -569,6 +583,7 @@ impl MmLedger {
                 pending_profit_hive_raw: 0,
                 compounded_profit_hive_raw: 0,
                 swept_profit_hive_raw: 0,
+                paced: PacedState::default(),
             });
             let profit_raw = hive_raw.saturating_sub(st.net_hive_spent_raw);
             st.net_hive_spent_raw = st.net_hive_spent_raw.saturating_sub(hive_raw);
