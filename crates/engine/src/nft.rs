@@ -129,6 +129,12 @@ impl Target {
     }
 }
 
+/// How many NFTs a payment covers.
+fn paid_capacity(hive_raw: u128) -> u64 {
+    let nfts = (hive_raw / SYMBOL_RESERVE_HIVE_RAW).saturating_mul(u128::from(NFT_CAPACITY_PER_RESERVE));
+    nfts.min(u128::from(MAX_NFT_CAPACITY)) as u64
+}
+
 fn require_open_mint(col: &NftCollectionRecord) -> Result<(), EngineError> {
     if col.mint_closed { Err(rejected("minting is closed")) } else { Ok(()) }
 }
@@ -182,11 +188,9 @@ pub(crate) fn execute(
                 return Err(rejected("symbol already exists"));
             }
             let res = read_reservation_w(w, symbol.as_str())?
-                .filter(|r| r.reserver == sender && r.expires_block >= block_num)
-                .ok_or_else(|| rejected("symbol not reserved by this account, or reservation expired"))?;
-            let paid_for = (res.paid_hive_raw / SYMBOL_RESERVE_HIVE_RAW)
-                .saturating_mul(u128::from(NFT_CAPACITY_PER_RESERVE));
-            if u128::from(*capacity) > paid_for {
+                .filter(|r| r.reserver == sender && r.paid_to == CLAIM_FEE_ACCOUNT && r.expires_block >= block_num)
+                .ok_or_else(|| rejected("symbol not reserved for a collection by this account, or reservation expired"))?;
+            if *capacity > paid_capacity(res.paid_hive_raw) {
                 return Err(rejected("capacity exceeds 10,000 NFTs per 50.000 HIVE reserved"));
             }
             m.collection = Some(NftCollectionRecord {
@@ -472,6 +476,27 @@ fn finish(symbol: &Symbol, mut m: NftMutations, (kind, mut details): NftEvent) -
     m.symbol = symbol.as_str().to_string();
     details["symbol"] = serde_json::json!(symbol);
     (m, (kind, details))
+}
+
+/// A payment for more room in the payer's own collection, at the same price as when it was created.
+pub(crate) fn execute_expand(
+    w: &WriteTransaction,
+    tr: &L1TransferOp,
+    symbol: &Symbol,
+) -> Result<(NftMutations, NftEvent), EngineError> {
+    if tr.to != CLAIM_FEE_ACCOUNT {
+        return Err(rejected("payment for more room must be sent to @hive-swap-fees"));
+    }
+    let mut col = Target::read(w, symbol, &tr.from)?.issuer_only()?;
+    require_open_mint(&col)?;
+    let added = paid_capacity(tr.amount_raw).min(MAX_NFT_CAPACITY.saturating_sub(col.capacity));
+    if added == 0 {
+        return Err(rejected("less than 50.000 HIVE, or the collection already has the most room possible"));
+    }
+    col.capacity += added;
+    let details = serde_json::json!({ "added": added, "capacity": col.capacity });
+    let m = NftMutations { collection: Some(col), ..Default::default() };
+    Ok(finish(symbol, m, ("nft.capacity_added", details)))
 }
 
 /// A lock-fee transfer: reserve a listed NFT for the payer and fix every amount they must pay.

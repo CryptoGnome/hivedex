@@ -175,8 +175,8 @@ export type HiveOpTuple = HiveCustomJsonTuple | HiveTransferTuple;
 
 // ---- NFTs (SPEC.md section 5) ----
 
-export const HIVEDEX_NFT_CAPACITY_PER_RESERVE = 10_000; // NFTs each 50.000 HIVE reservation pays for
-export const HIVEDEX_MAX_NFT_CAPACITY = 100_000;
+export const HIVEDEX_NFT_CAPACITY_PER_RESERVE = 10_000; // NFTs each 50.000 HIVE pays for
+export const HIVEDEX_MAX_NFT_CAPACITY = 1_000_000;
 export const HIVEDEX_MAX_NFT_ROYALTY_BPS = 1_000; // 10%
 export const HIVEDEX_NFT_SALE_FEE_BPS = 100; // 1%, part of the price
 export const HIVEDEX_MAX_NFT_HELPERS = 10; // minters, and as many editors

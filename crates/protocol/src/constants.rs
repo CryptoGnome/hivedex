@@ -146,7 +146,7 @@ pub const MAX_META_DESCRIPTION_BYTES: usize = 280;
 pub const MAX_META_URL_BYTES: usize = 256;
 
 /// Token symbol reservation fee: `50.000 HIVE` (`50_000` raw) sent to `TOKEN_CREATE_FEE_ACCOUNT`
-/// (`@hive-swap.com`) with memo `hivedex:reserve:<SYMBOL>`.
+/// (`@hive-swap.com`) with memo `hivedex:reserve:<SYMBOL>`. NFT collections pay `CLAIM_FEE_ACCOUNT` instead.
 pub const SYMBOL_RESERVE_HIVE_RAW: u128 = 50_000;
 
 /// How many Hive blocks a symbol reservation remains valid before expiring (~50 min).
@@ -264,8 +264,9 @@ pub const CHECKPOINT_INTERVAL: u64 = 1_000;
 /// Non-consensus history retention window for `EVENTS` and `TX_RESULTS` on light nodes (~7 days).
 pub const HISTORY_RETENTION_BLOCKS: u64 = 201_600;
 
-/// Most NFTs one collection can hold at a time, and how many each `50.000 HIVE` reserved pays for.
-pub const MAX_NFT_CAPACITY: u64 = 100_000;
+/// Most NFTs one collection can hold at a time, and how many each `50.000 HIVE` pays for, both when it is
+/// created and when room is added later. Paid to `CLAIM_FEE_ACCOUNT`.
+pub const MAX_NFT_CAPACITY: u64 = 1_000_000;
 pub const NFT_CAPACITY_PER_RESERVE: u64 = 10_000;
 
 /// Maximum creator royalty on NFT sales and rentals (10%).

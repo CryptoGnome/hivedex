@@ -18,8 +18,20 @@ test('the reservation always pays for the whole capacity', () => {
   assert.equal(paid(1), '50.000 HIVE');
   assert.equal(paid(10_000), '50.000 HIVE');
   assert.equal(paid(10_001), '100.000 HIVE');
-  assert.equal(paid(100_000), '500.000 HIVE');
-  bad({ zero: () => paid(0), 'over 100,000': () => paid(100_001), fraction: () => paid(1.5) });
+  assert.equal(paid(1_000_000), '5000.000 HIVE');
+  bad({ zero: () => paid(0), 'over 1,000,000': () => paid(1_000_001), fraction: () => paid(1.5) });
+});
+
+test('more room costs the same as at the start, and never pays for room that does not fit', () => {
+  const paid = (add: number, capacity = 100) => (sdk.buildNftExpand({ issuer: 'maker', ...nft, capacity, add }) as any)[1].amount;
+  assert.equal(paid(10_000), '50.000 HIVE');
+  assert.equal(paid(30_000), '150.000 HIVE');
+  assert.equal(paid(10_000, 990_000), '50.000 HIVE');
+  assert.equal(paid(10_000, 995_000), '50.000 HIVE'); // the last 5,000
+  bad({
+    zero: () => paid(0), 'part of a block': () => paid(15_000), negative: () => paid(-10_000),
+    'already at the maximum': () => paid(10_000, 1_000_000), 'one block too many': () => paid(20_000, 990_000),
+  });
 });
 
 test('collection settings', () => {

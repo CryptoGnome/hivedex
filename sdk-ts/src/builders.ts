@@ -826,7 +826,7 @@ function makeNftOp(
 
 /**
  * Reserve the symbol and create a collection in one Hive transaction (Active key). Costs 50.000 HIVE for
- * every 10,000 NFTs of `capacity`. `capacity`, `royaltyBps` and `mutableProps` can never change.
+ * every 10,000 NFTs of `capacity`. `royaltyBps` and `mutableProps` can never change; room can be added later.
  */
 export function buildNftReserveAndCreate(params: {
   issuer: string;
@@ -849,11 +849,28 @@ export function buildNftReserveAndCreate(params: {
   });
   const reserve = makeHiveTransfer(
     params.issuer,
-    HIVEDEX_TOKEN_CREATE_FEE_ACCOUNT,
+    HIVEDEX_CLAIM_FEE_ACCOUNT,
     BigInt(HIVEDEX_RESERVE_HIVE_RAW) * BigInt(Math.ceil(capacity / HIVEDEX_NFT_CAPACITY_PER_RESERVE)),
     `hivedex:reserve:${assertValidSymbol(params.symbol)}`,
   );
   return [reserve, create];
+}
+
+/**
+ * Buy more room for a collection (the issuer's Active key): 50.000 HIVE for every 10,000 NFTs in `add`, which must
+ * be a multiple of 10,000. Pass the collection's current `capacity`: a payment past the maximum is not refunded.
+ */
+export function buildNftExpand(params: { issuer: string; symbol: string; capacity: number; add: number }): HiveTransferTuple {
+  const capacity = assertInt(params.capacity, 'capacity', 1, HIVEDEX_MAX_NFT_CAPACITY);
+  const add = assertInt(params.add, 'add', HIVEDEX_NFT_CAPACITY_PER_RESERVE, HIVEDEX_MAX_NFT_CAPACITY);
+  if (add % HIVEDEX_NFT_CAPACITY_PER_RESERVE) throw new Error(`add must be a multiple of ${HIVEDEX_NFT_CAPACITY_PER_RESERVE}`);
+  if (capacity + add - HIVEDEX_MAX_NFT_CAPACITY >= HIVEDEX_NFT_CAPACITY_PER_RESERVE) throw new Error('add pays for more room than a collection can have');
+  return makeHiveTransfer(
+    params.issuer,
+    HIVEDEX_CLAIM_FEE_ACCOUNT,
+    BigInt(HIVEDEX_RESERVE_HIVE_RAW) * BigInt(add / HIVEDEX_NFT_CAPACITY_PER_RESERVE),
+    `hivedex:nft_expand:${assertValidSymbol(params.symbol)}`,
+  );
 }
 
 export function buildNftAddTypes(params: { issuer: string; symbol: string; types: readonly NftTypeInput[] }): HiveCustomJsonTuple {

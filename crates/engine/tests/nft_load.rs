@@ -1,4 +1,5 @@
-//! Load measurement, not a pass/fail rule: ten full 100,000-NFT collections.
+//! Load measurement, not a pass/fail rule: 1,000,000 NFTs in one full collection, or spread over
+//! `NFT_LOAD_COLLECTIONS` of them.
 //! `cargo test --release -p hivedex-engine --test nft_load -- --ignored --nocapture`
 //! Set `NFT_LOAD_DIR` to keep the database on disk rather than in a RAM-backed /tmp.
 
@@ -23,7 +24,9 @@ fn status_kb(key: &str) -> u64 {
 
 #[test]
 #[ignore = "takes about a minute; run by hand"]
-fn ten_full_collections() {
+fn a_million_nfts() {
+    let collections: u64 = std::env::var("NFT_LOAD_COLLECTIONS").map_or(1, |n| n.parse().unwrap());
+    let size = 1_000_000 / collections;
     let dir = match std::env::var("NFT_LOAD_DIR") {
         Ok(d) => tempfile::tempdir_in(d).unwrap(),
         Err(_) => tempfile::tempdir().unwrap(),
@@ -46,36 +49,40 @@ fn ten_full_collections() {
     let img = format!("ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy/{}", "a".repeat(60));
     let props = "x".repeat(MAX_NFT_PROPS_BYTES);
     let mut mint_ms = vec![];
-    for c in 0..10 {
+    for c in 0..collections {
         let sym = format!("LOAD{c}");
         apply(vec![HiveOperation::Transfer(L1TransferOp {
-            from: "maker".into(), to: TOKEN_CREATE_FEE_ACCOUNT.into(), amount_raw: 500_000, asset: L1Asset::Hive,
+            from: "maker".into(), to: CLAIM_FEE_ACCOUNT.into(), amount_raw: 5_000_000, asset: L1Asset::Hive,
             memo: format!("hivedex:reserve:{sym}"),
         })]);
-        apply(vec![op(json!({"op": "nft.create_collection", "symbol": sym, "capacity": 100_000, "royalty_bps": 500,
+        apply(vec![op(json!({"op": "nft.create_collection", "symbol": sym, "capacity": size, "royalty_bps": 500,
             "mutable_props": true, "metadata": {"name": "Load"}}))]);
         apply((0..500).map(|_| op(json!({"op": "nft.add_types", "symbol": sym,
             "types": vec![json!({"name": "Load test item", "image": img, "rarity": "Common"}); 20]}))).collect());
-        // The first collection measures full mint blocks: 10 ops x 100 mints, without props to fit 8 KB.
-        // The others mint with full props, 14 per op.
-        let per_op = if c == 0 { 100 } else { 14 };
-        for ids in (1..=100_000u64).collect::<Vec<_>>().chunks(if c == 0 { 1_000 } else { 5_000 }) {
+        // The first 100,000 NFTs measure full mint blocks: 10 ops x 100 mints, without props to fit 8 KB.
+        // The others are minted with full props, 14 per op.
+        let mut next = 1;
+        while next <= size {
+            let bare = c == 0 && next <= 100_000;
+            let per_op = if bare { 100 } else { 14 };
+            let ids: Vec<u64> = (next..=size).take(if bare { 1_000 } else { 5_000 }).collect();
+            next += ids.len() as u64;
             let ops: Vec<_> = ids.chunks(per_op).map(|ids| op(json!({"op": "nft.mint", "symbol": sym,
                 "items": ids.iter().map(|id| json!({"to": format!("player{:010}", id / 100), "type": 1 + id % 10_000,
-                    "props": if c == 0 { "" } else { &props }})).collect::<Vec<_>>()}))).collect();
+                    "props": if bare { "" } else { &props }})).collect::<Vec<_>>()}))).collect();
             let n = ops.len() as u64;
             let (t, s) = apply(ops);
             assert_eq!(s.ops_applied, n);
-            if c == 0 { mint_ms.push(t.as_millis()) }
+            if bare { mint_ms.push(t.as_millis()) }
         }
     }
     let (mut plain, mut checks) = (vec![], vec![]);
     // Checkpoints after building, after no change, and after 20,000 and 100,000 random NFTs were edited.
     for edits in [0u64, 0, 20_000, 100_000] {
-        for c in 0..10 {
-            let ids: std::collections::BTreeSet<u64> = (0..edits / 10).map(|k| {
+        for c in 0..collections {
+            let ids: std::collections::BTreeSet<u64> = (0..edits / collections).map(|k| {
                 let h = blake3::hash(format!("{edits}-{c}-{k}-{}", checks.len()).as_bytes());
-                1 + u64::from_be_bytes(h.as_bytes()[..8].try_into().unwrap()) % 100_000
+                1 + u64::from_be_bytes(h.as_bytes()[..8].try_into().unwrap()) % size
             }).collect();
             for ids in ids.into_iter().collect::<Vec<_>>().chunks(1_400) {
                 apply(ids.chunks(14).map(|ids| op(json!({"op": "nft.set_props", "symbol": format!("LOAD{c}"),
@@ -91,7 +98,7 @@ fn ten_full_collections() {
     // The worst pack: 10 items from a 100-type table. 20 ops x 10 packs in one block.
     let packs = 2_000u64;
     apply(vec![HiveOperation::Transfer(L1TransferOp {
-        from: "maker".into(), to: TOKEN_CREATE_FEE_ACCOUNT.into(), amount_raw: 500_000, asset: L1Asset::Hive,
+        from: "maker".into(), to: CLAIM_FEE_ACCOUNT.into(), amount_raw: 500_000, asset: L1Asset::Hive,
         memo: "hivedex:reserve:PACKS".into(),
     })]);
     apply(vec![op(json!({"op": "nft.create_collection", "symbol": "PACKS", "capacity": 100_000, "royalty_bps": 0,
@@ -120,13 +127,13 @@ fn ten_full_collections() {
         let n = f();
         println!("page of {n} {name}: {} us", t.elapsed().as_micros());
     };
-    page("items", &|| e.list_nfts("LOAD1", &NftFilter::default(), (0, 50_000), 200).unwrap().unwrap().items.len());
-    page("items, nothing matches", &|| e.list_nfts("LOAD1", &rare, (0, 0), 200).unwrap().unwrap().items.len());
+    page("items", &|| e.list_nfts("LOAD0", &NftFilter::default(), (0, 50_000), 200).unwrap().unwrap().items.len());
+    page("items, nothing matches", &|| e.list_nfts("LOAD0", &rare, (0, 0), 200).unwrap().unwrap().items.len());
     page("items of one account", &|| e.list_account_nfts("player0000000500", NftRole::Owner, None, None, 200).unwrap().items.len());
 
     mint_ms.sort();
     plain.sort();
-    println!("1,000,000 NFTs with full props, 100,000 types");
+    println!("1,000,000 NFTs in {collections} collection(s), {} types", collections * 10_000);
     println!("checkpoint block: unchanged {} ms, 20,000 edits {} ms, 100,000 edits {} ms", checks[1], checks[2], checks[3]);
     println!("empty block median {} us", plain[plain.len() / 2]);
     println!("block with 1,000 mints: median {} ms, slowest {} ms", mint_ms[mint_ms.len() / 2], mint_ms[mint_ms.len() - 1]);

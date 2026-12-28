@@ -125,7 +125,7 @@ fn pay(from: &str, to: &str, raw: u128, memo: &str) -> HiveOperation {
 fn node() -> Node {
     let mut n = Node::new();
     for symbol in ["AXE", "KNIGHT"] {
-        n.send(vec![pay("maker", TOKEN_CREATE_FEE_ACCOUNT, 50_000, &format!("hivedex:reserve:{symbol}"))]);
+        n.send(vec![pay("maker", CLAIM_FEE_ACCOUNT, 50_000, &format!("hivedex:reserve:{symbol}"))]);
         n.op("maker", json!({"op": "nft.create_collection", "symbol": symbol, "capacity": 10_000, "royalty_bps": 500,
             "mutable_props": true, "metadata": {"name": "Knights"}}));
     }

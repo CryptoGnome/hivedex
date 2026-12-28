@@ -33,7 +33,7 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 ## 3. Operations & Native L1 Triggers
 
 ### 3.1 Tokens
-- **Symbol Reservation (L1 `transfer`):** Send `>= 50.000 HIVE` (`50_000` raw) to `@hive-swap.com` with memo `hivedex:reserve:<SYMBOL>`. Reserves `<SYMBOL>` for `from` for `1_000` blocks. Rejected while the symbol exists or another reservation is still active. Reservation and `token.create` can be batched in one atomic Hive L1 transaction.
+- **Symbol Reservation (L1 `transfer`):** Send `>= 50.000 HIVE` (`50_000` raw) to `@hive-swap.com` with memo `hivedex:reserve:<SYMBOL>` (for an NFT collection, to `@hive-swap-fees` instead, §5.2). Reserves `<SYMBOL>` for `from` for `1_000` blocks. Rejected while the symbol exists or another reservation is still active. Reservation and `token.create` can be batched in one atomic Hive L1 transaction.
 - **`token.create`:** Consumes the sender's active reservation. Immutable fields: `precision`, `max_supply`, `mintable`, optional `initial_supply` (minted to the creator; must be `> 0` if `!mintable` and there is no `hp_launch`), optional `unstake_cooldown_blocks` (`0` = staking disabled, which only `token.enable_staking` can change, or `1_200..=806_400`), optional `metadata`, optional `hp_launch` (§3.2).
 - **`token.issue`:** Issuer mints `amount > 0` to `to != @null` while `mintable` and `supply + amount <= max_supply`.
 - **`token.issue_many`:** (Active from `BATCH_TOKEN_OPS_ACTIVATION_BLOCK`.) Issuer atomically mints `1..=200` compact `[to, amount]` recipient entries (`amount > 0`, `to != @null`) while `mintable` and `supply + total <= max_supply`. Duplicate recipients are allowed and summed; emits one summary `token.issued_many` event (`symbol`, `total_amount`, `count`, `recipients`, `memo`).
@@ -116,7 +116,7 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 
 ### 5.1 Records & Limits
 
-- **Collection:** `symbol`, `issuer`, `metadata`, `capacity`, `royalty_bps`, `mutable_props`, `minters`, `editors`, `mint_closed`, `created_block`, `last_meta_block`, and the counters `used`, `last_id`, `last_type`. `symbol`, `capacity`, `royalty_bps` and `mutable_props` never change.
+- **Collection:** `symbol`, `issuer`, `metadata`, `capacity`, `royalty_bps`, `mutable_props`, `minters`, `editors`, `mint_closed`, `created_block`, `last_meta_block`, and the counters `used`, `last_id`, `last_type`. `symbol`, `royalty_bps` and `mutable_props` never change, and `capacity` can only grow (§5.2).
 - **Type** (what an item is): `type` (numbered `1, 2, 3...` in the order added), `name`, `image`, `rarity`, `metadata_uri`, `max_supply` (optional edition size), `minted`, `in_pack` (it is in some pack's table), and an optional pack table. Nobody can edit or delete a type.
 - **NFT** (one copy): `id`, `owner`, `type`, `props`, `minted_block`, and at most one each of `listing`, `lock` and `rental`.
 - **Capacity** is how many NFTs may exist **at the same time**, not how many can ever be minted. An NFT uses `1` unit. A pack uses as many units as it has `items`, from mint until it is opened, so opening can never fail for lack of room. Burning frees units. `used <= capacity` always holds.
@@ -132,7 +132,7 @@ Every op needs exactly 1 Active authority, except that an editor may sign `nft.s
 
 | Op | Sender | Fields and rules |
 | --- | --- | --- |
-| `nft.create_collection` | Reserver | `symbol`, `capacity`, `royalty_bps` (`0..=1_000`), `mutable_props`, `metadata`, optional `minters` and `editors`. Consumes the sender's active reservation (§3.1). `1 <= capacity <= min(100_000, 10_000 * floor(paid_hive / 50.000 HIVE))`. The symbol must not be a token or a collection. |
+| `nft.create_collection` | Reserver | `symbol`, `capacity`, `royalty_bps` (`0..=1_000`), `mutable_props`, `metadata`, optional `minters` and `editors`. Consumes the sender's active reservation, paid to `@hive-swap-fees`. `1 <= capacity <= min(1_000_000, 10_000 * floor(paid_hive / 50.000 HIVE))`. The symbol must not be a token or a collection. |
 | `nft.add_types` | Issuer | `symbol`, `types`: `1..=20` of `{name, image, rarity?, metadata_uri?, max_supply?}`. At most `min(capacity, 10_000)` types per collection. `max_supply`, if set, is `>= 1`. Rejected once minting is closed. |
 | `nft.set_pack` | Issuer | `symbol`, `type`, `items` (`1..=10`), `table`: `1..=100` of `[type, weight]` (§5.6). |
 | `nft.mint` | Issuer or minter | `symbol`, `items`: `1..=100` of `{to, type, id?, props?}`, processed in order. `to != @null`. Must fit `capacity` and each type's `max_supply`. Rejected for a pack-only type (§5.6) or once minting is closed. |
@@ -148,6 +148,9 @@ Every op needs exactly 1 Active authority, except that an editor may sign `nft.s
 | `nft.unlist` | Owner | `symbol`, `ids` (`1..=50`), all currently holding a listing record. |
 | `nft.open` | Owner | `symbol`, `ids`: `1..=10` packs, opened in the order given (§5.6). |
 
+- **Paying for a collection:** both payments are L1 `transfer`s of HIVE to `@hive-swap-fees`, at `50.000 HIVE` for every `10_000` NFTs.
+  - **To create it:** `hivedex:reserve:<SYMBOL>`, under the rules of §3.1 apart from the recipient. A symbol reserved this way cannot be used by `token.create`, and one paid to `@hive-swap.com` cannot be used by `nft.create_collection`.
+  - **To add room later:** `hivedex:nft_expand:<SYMBOL>`, from the issuer, at any time until minting is closed. `capacity` grows by `10_000 * floor(paid_hive / 50.000 HIVE)`, but never past `1_000_000`. Anything paid beyond that, or for part of a block of `10_000`, is not refunded. Editions (`max_supply`) do not change.
 - **Collection metadata** uses the token metadata rules (§2) with three changes: `name` is required, and `icon_url` and `metadata_uri` must be empty or an IPFS address as in §5.1.
 - **What blocks an owner's op:** `transfer`, `burn` and `open` are rejected while the NFT has an open listing, an active lock or an active rental. `list` and `unlist` are rejected during an active lock or rental. Any successful owner op also deletes that NFT's old lock.
 - **Memos** follow the existing L2 memo rules (§2).
@@ -217,7 +220,7 @@ The buyer sends these in **one Hive transaction**, all in HIVE. Hive applies all
   - The checkpoint takes the label `nft_records` and then the 2,048 bytes of the total, both framed.
   - Because records are not read again, one damaged on a node's own disk is noticed when it next changes, not at the next checkpoint.
 - Lookup indexes by owner, buyer and renter are local and not part of consensus.
-- An `nft_claim`, `nft_rent` or `nft_fill` transfer that achieves nothing, for example paid in HBD, is recorded as a local `fill.unmatched` event under the existing limit of `64` per block.
+- An `nft_expand`, `nft_claim`, `nft_rent` or `nft_fill` transfer that achieves nothing, for example paid in HBD, is recorded as a local `fill.unmatched` event under the existing limit of `64` per block.
 - NFT sales and rentals do not count towards `GET /v1/leaderboard/usage`.
 
 ### 5.8 Events
@@ -227,6 +230,7 @@ Events are hashed into `state_root`. Each has `symbol`, plus:
 | Event | Actor | Details |
 | --- | --- | --- |
 | `nft.collection_created` | issuer | `capacity`, `royalty_bps`, `mutable_props` |
+| `nft.capacity_added` | issuer | `added`, `capacity` (the new total) |
 | `nft.types_added` | issuer | `first_type`, `count` |
 | `nft.pack_set` | issuer | `type`, `items` |
 | `nft.minted` | sender | `items` (`[to, type, id]`), `recipients` (`[to, count]`) |

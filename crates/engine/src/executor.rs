@@ -3474,6 +3474,9 @@ fn execute_protocol_op(
             if res.reserver != sender || res.expires_block < block_num {
                 return Err(EngineError::Rejected("reservation expired or wrong account".into()));
             }
+            if res.paid_to == CLAIM_FEE_ACCOUNT {
+                return Err(EngineError::Rejected("symbol is reserved for an NFT collection".into()));
+            }
 
             let init_supply = initial_supply.unwrap_or(0);
             if init_supply > *max_supply {
@@ -5090,14 +5093,17 @@ fn record_unmatched_fill(
 ) -> Result<Option<Vec<u64>>, EngineError> {
     let mut nft_symbol = None;
     let (target_key, target_id) = match parse_l1_memo(&tr.memo) {
-        Some(L1MemoAction::FillClaim { claim_id }) => ("claim_id", claim_id),
-        Some(L1MemoAction::FillIntent { intent_id }) => ("intent_id", intent_id),
+        Some(L1MemoAction::FillClaim { claim_id }) => ("claim_id", serde_json::json!(claim_id)),
+        Some(L1MemoAction::FillIntent { intent_id }) => ("intent_id", serde_json::json!(intent_id)),
+        Some(L1MemoAction::NftExpand { symbol }) if block_num >= NFT_ACTIVATION_BLOCK => {
+            ("symbol", serde_json::json!(symbol))
+        }
         Some(
             L1MemoAction::NftLock { symbol, id, .. }
             | L1MemoAction::NftPay { part: NftPayPart::Seller, symbol, id },
         ) if block_num >= NFT_ACTIVATION_BLOCK => {
             nft_symbol = Some(symbol);
-            ("id", id)
+            ("id", serde_json::json!(id))
         }
         _ => return Ok(None),
     };
@@ -5118,7 +5124,7 @@ fn record_unmatched_fill(
         "memo": tr.memo,
         "reason": reason,
     });
-    details[target_key] = serde_json::json!(target_id);
+    details[target_key] = target_id;
     if let Some(symbol) = nft_symbol {
         details["symbol"] = serde_json::json!(symbol);
     }
@@ -5161,7 +5167,8 @@ fn execute_l1_transfer(
 
     match action {
         L1MemoAction::ReserveSymbol { symbol } => {
-            if tr.to != TOKEN_CREATE_FEE_ACCOUNT || tr.amount_raw < SYMBOL_RESERVE_HIVE_RAW {
+            let for_collection = tr.to == CLAIM_FEE_ACCOUNT && block_num >= NFT_ACTIVATION_BLOCK;
+            if !(tr.to == TOKEN_CREATE_FEE_ACCOUNT || for_collection) || tr.amount_raw < SYMBOL_RESERVE_HIVE_RAW {
                 return Ok(None);
             }
             if read_token_w(w, symbol.as_str())?.is_some()
@@ -5610,7 +5617,15 @@ fn execute_l1_transfer(
             Ok(Some(("l1.fill_intent".into(), m, Some(trade))))
         }
 
-        L1MemoAction::NftLock { .. } | L1MemoAction::NftPay { .. } if block_num < NFT_ACTIVATION_BLOCK => Ok(None),
+        L1MemoAction::NftExpand { .. } | L1MemoAction::NftLock { .. } | L1MemoAction::NftPay { .. }
+            if block_num < NFT_ACTIVATION_BLOCK => Ok(None),
+
+        L1MemoAction::NftExpand { symbol } => {
+            let (changes, (kind, details)) = nft::execute_expand(w, tr, &symbol)?;
+            m.nft = Some(changes);
+            m.events.push((kind.into(), tr.from.clone(), details));
+            Ok(Some(("l1.nft_expand".into(), m, None)))
+        }
 
         L1MemoAction::NftLock { symbol, id, price, rent_blocks } => {
             let (changes, (kind, details)) = nft::execute_lock(w, block_num, tr, &symbol, id, price, rent_blocks)?;

@@ -161,7 +161,13 @@ impl Sim {
 
     #[track_caller]
     fn reserve(&mut self, who: &str, symbol: &str, raw: u128) {
-        self.ok_tx(vec![pay(who, TOKEN_CREATE_FEE_ACCOUNT, raw, &format!("hivedex:reserve:{symbol}"))]);
+        self.ok_tx(vec![pay(who, FEES, raw, &format!("hivedex:reserve:{symbol}"))]);
+    }
+
+    /// Tokens keep paying the token fee account.
+    #[track_caller]
+    fn reserve_token(&mut self, who: &str, symbol: &str) {
+        self.ok_tx(vec![pay(who, TOKEN_CREATE_FEE_ACCOUNT, 50_000, &format!("hivedex:reserve:{symbol}"))]);
     }
 
     #[track_caller]
@@ -266,6 +272,11 @@ fn editors(e: Value) -> Value {
     json!({"op": "nft.set_editors", "symbol": "KNIGHT", "editors": e})
 }
 
+/// Pay for more room in `KNIGHT`.
+fn room(from: &str, raw: u128) -> HiveOperation {
+    pay(from, FEES, raw, "hivedex:nft_expand:KNIGHT")
+}
+
 fn lock_fee(price: u128) -> u128 {
     (price * 10).div_ceil(10_000).max(1)
 }
@@ -299,7 +310,9 @@ fn without(mut ops: Vec<HiveOperation>, i: usize) -> Vec<HiveOperation> {
 #[test]
 fn nothing_nft_has_any_effect_before_activation() {
     let mut s = Sim::at(112_900_000);
-    s.reserve("maker", "KNIGHT", 50_000);
+    s.skip(1);
+    s.no_tx(vec![pay("maker", FEES, 50_000, "hivedex:reserve:KNIGHT")]);
+    s.reserve_token("maker", "KNIGHT");
     for body in [
         collection("KNIGHT", json!({})), add_types(json!([{"name": "A", "image": IMG}])), mint1("alice", 1),
         props(1, "x"), transfer(&[1], "bob"), burn(&[1]), list(&[1], 1_000, 112_901_000), unlist(&[1]), open(&[1]),
@@ -310,7 +323,7 @@ fn nothing_nft_has_any_effect_before_activation() {
         s.no("maker", body);
     }
     let mut memos = full("bob", 1);
-    memos.extend([claim("bob", 1, 10_000), rent("bob", 1, 10_000, 28_800)]);
+    memos.extend([claim("bob", 1, 10_000), rent("bob", 1, 10_000, 28_800), room("maker", 50_000)]);
     s.no_tx(memos);
     assert!(s.e.get_tx_results(&format!("tx{}", s.next - 1)).unwrap().unwrap_or_default().is_empty(), "must be ignored, not refused");
     assert!(s.e.list_events_filtered(None, None, Some("fill.unmatched"), None, 5).unwrap().is_empty());
@@ -318,10 +331,10 @@ fn nothing_nft_has_any_effect_before_activation() {
 
 #[test]
 fn activation_starts_exactly_at_its_block() {
-    let mut s = Sim::at(NFT_BLOCK - 2);
-    s.reserve("maker", "KNIGHT", 50_000);
-    s.no("maker", collection("KNIGHT", json!({})));
-    s.ok("maker", collection("KNIGHT", json!({})));
+    let both = |s: &mut Sim| s.send(vec![pay("maker", FEES, 50_000, "hivedex:reserve:KNIGHT"), op("maker", collection("KNIGHT", json!({})))]);
+    let mut s = Sim::at(NFT_BLOCK - 1);
+    assert_eq!(both(&mut s), vec![false, false]);
+    assert_eq!(both(&mut s), vec![true, true]);
 }
 
 #[test]
@@ -343,13 +356,103 @@ fn capacity_never_exceeds_what_was_paid() {
     let mut s = Sim::at(NFT_BLOCK);
     for (sym, paid, over, max) in [
         ("AA", 50_000u128, 10_001u64, 10_000u64), ("BB", 99_999, 10_001, 10_000), ("CC", 100_000, 20_001, 20_000),
-        ("DD", 500_000, 100_001, 100_000), ("EE", 5_000_000, 100_001, 100_000),
+        ("DD", 5_000_000, 1_000_001, 1_000_000), ("EE", 50_000_000, 1_000_001, 1_000_000),
     ] {
         s.reserve("maker", sym, paid);
         s.no("maker", collection(sym, json!({"capacity": over})));
         s.no("maker", collection(sym, json!({"capacity": 0})));
         s.ok("maker", collection(sym, json!({"capacity": max})));
     }
+}
+
+#[test]
+fn a_collection_and_a_token_each_pay_their_own_account() {
+    let token = |sym: &str| json!({"op": "token.create", "symbol": sym, "precision": 3, "max_supply": "1000",
+        "initial_supply": "1000", "mintable": false});
+    let mut s = Sim::at(NFT_BLOCK);
+    s.reserve_token("maker", "AA");
+    s.no("maker", collection("AA", json!({})));
+    s.ok("maker", token("AA"));
+    s.reserve("maker", "BB", 50_000);
+    s.no("maker", token("BB"));
+    s.ok("maker", collection("BB", json!({})));
+    s.no_tx(vec![pay("maker", "mallory", 50_000, "hivedex:reserve:CC")]);
+}
+
+#[test]
+fn more_room_costs_the_same_as_at_the_start() {
+    let mut s = Sim::new();
+    let mut capacity = 100;
+    for (paid, added) in [(50_000u128, 10_000u64), (99_999, 10_000), (150_000, 30_000)] {
+        s.ok_tx(vec![room("maker", paid)]);
+        capacity += added;
+        assert_eq!(s.last("nft.capacity_added"), json!({"symbol": "KNIGHT", "added": added, "capacity": capacity}));
+        assert_eq!(s.e.get_nft_collection("KNIGHT").unwrap().unwrap().collection.capacity, capacity);
+    }
+    // Two transfers in one transaction are two purchases, not one counted twice.
+    s.ok_tx(vec![room("maker", 50_000), room("maker", 50_000)]);
+    assert_eq!(s.e.get_nft_collection("KNIGHT").unwrap().unwrap().collection.capacity, capacity + 20_000);
+}
+
+#[test]
+fn room_that_would_add_nothing_is_refused_and_recorded_for_support() {
+    let mut s = Sim::new();
+    s.coin("COIN", json!({}));
+    let memo = "hivedex:nft_expand:KNIGHT";
+    for bad in [
+        room("maker", 49_999), room("game", 50_000), room("mallory", 50_000), pay("maker", "mallory", 50_000, memo),
+        pay("maker", TOKEN_CREATE_FEE_ACCOUNT, 50_000, memo), pay_in(L1Asset::Hbd, "maker", FEES, 50_000, memo),
+        pay("maker", FEES, 50_000, "hivedex:nft_expand:NOPE"), pay("maker", FEES, 50_000, "hivedex:nft_expand:COIN"),
+    ] {
+        let HiveOperation::Transfer(t) = bad.clone() else { unreachable!() };
+        s.no_tx(vec![bad]);
+        let e = s.last("fill.unmatched");
+        assert_eq!((&e["from"], &e["to"], &e["amount"], &e["memo"]), (&json!(t.from), &json!(t.to), &json!(t.amount_raw.to_string()), &json!(t.memo)));
+        assert_eq!(e["symbol"], json!(t.memo.rsplit(':').next()));
+    }
+}
+
+#[test]
+fn room_never_passes_the_maximum_and_a_payment_buys_what_still_fits() {
+    let mut s = Sim::at(NFT_BLOCK);
+    s.reserve("maker", "KNIGHT", 4_900_000);
+    s.ok("maker", collection("KNIGHT", json!({"capacity": 975_000})));
+    s.ok_tx(vec![room("maker", 500_000)]);
+    assert_eq!(s.last("nft.capacity_added"), json!({"symbol": "KNIGHT", "added": 25_000, "capacity": 1_000_000}));
+    s.no_tx(vec![room("maker", 50_000)]);
+    // More HIVE than exists must not wrap around to a small number.
+    let mut s = Sim::new();
+    s.ok_tx(vec![room("maker", u128::MAX)]);
+    assert_eq!(s.last("nft.capacity_added")["capacity"], json!(1_000_000));
+}
+
+#[test]
+fn a_full_collection_can_mint_again_once_it_has_more_room() {
+    let mut s = Sim::with_nfts(98);
+    s.mint("alice", 2, 2);
+    s.no("maker", mint1("bob", 1));
+    // Bought and used in one Hive transaction.
+    s.ok_tx(vec![room("maker", 50_000), op("maker", mint1("bob", 1))]);
+    assert_eq!(s.last("nft.minted")["items"], json!([["bob", 1, 101]]));
+    // Limited editions stay limited, and nothing else moved.
+    s.no("maker", mint1("bob", 2));
+    s.assert_owner("alice", 1);
+}
+
+#[test]
+fn a_finished_collection_cannot_grow() {
+    let mut s = Sim::new();
+    s.ok("maker", close());
+    s.no_tx(vec![room("maker", 50_000)]);
+    let mut s = Sim::new();
+    s.ok("maker", issuer("null"));
+    for who in ["maker", "null"] {
+        s.no_tx(vec![room(who, 50_000)]);
+    }
+    let mut s = Sim::new();
+    s.ok("maker", issuer("studio"));
+    s.no_tx(vec![room("maker", 50_000)]);
+    s.ok_tx(vec![room("studio", 50_000)]);
 }
 
 #[test]
@@ -370,11 +473,15 @@ fn a_token_and_a_collection_never_share_a_symbol() {
     let token = |sym: &str| json!({"op": "token.create", "symbol": sym, "precision": 3, "max_supply": "1000",
         "initial_supply": "1000", "mintable": false});
     let mut s = Sim::new();
-    s.no_tx(vec![pay("bob", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:KNIGHT")]);
+    for to in [TOKEN_CREATE_FEE_ACCOUNT, FEES] {
+        s.no_tx(vec![pay("bob", to, 50_000, "hivedex:reserve:KNIGHT")]);
+    }
     s.no("maker", token("KNIGHT"));
-    s.reserve("bob", "COIN", 50_000);
+    s.reserve_token("bob", "COIN");
     s.ok("bob", token("COIN"));
-    s.no_tx(vec![pay("maker", TOKEN_CREATE_FEE_ACCOUNT, 50_000, "hivedex:reserve:COIN")]);
+    for to in [TOKEN_CREATE_FEE_ACCOUNT, FEES] {
+        s.no_tx(vec![pay("maker", to, 50_000, "hivedex:reserve:COIN")]);
+    }
     s.no("bob", collection("COIN", json!({})));
 }
 
@@ -1346,7 +1453,7 @@ impl Sim {
     /// Token `symbol` by `maker`, who holds all 1,000 of it. Staking is off unless `over` says otherwise.
     #[track_caller]
     fn coin(&mut self, symbol: &str, over: Value) {
-        self.reserve("maker", symbol, 50_000);
+        self.reserve_token("maker", symbol);
         self.ok("maker", with(json!({"op": "token.create", "symbol": symbol, "precision": 0, "max_supply": "10000",
             "initial_supply": "1000", "mintable": false}), over));
     }

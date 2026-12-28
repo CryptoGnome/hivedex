@@ -494,7 +494,8 @@ pub enum NftPayPart {
 /// Deterministic memo actions triggered by native Hive L1 `HIVE` transfer ops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum L1MemoAction {
-    /// `hivedex:reserve:<SYMBOL>` — 50.000 HIVE token creation & symbol reservation sent to `TOKEN_CREATE_FEE_ACCOUNT` (`@hive-swap.com`)
+    /// `hivedex:reserve:<SYMBOL>` — 50.000 HIVE token creation & symbol reservation sent to `TOKEN_CREATE_FEE_ACCOUNT` (`@hive-swap.com`),
+    /// or, for an NFT collection, to `CLAIM_FEE_ACCOUNT` (SPEC.md section 5.2)
     ReserveSymbol { symbol: Symbol },
     /// `hivedex:claim:<order_id>:<hive_raw>[:<partner_acct>[:<partner_bps>]]` — anti-griefing lock fee sent to `CLAIM_FEE_ACCOUNT` (`@hive-swap-fees`)
     ClaimOrder {
@@ -507,6 +508,8 @@ pub enum L1MemoAction {
     FillClaim { claim_id: u64 },
     /// `hivedex:fill_intent:<intent_id>` — direct L1 HIVE payment from designated solver to seller
     FillIntent { intent_id: u64 },
+    /// Buy more room for a collection (SPEC.md section 5.2).
+    NftExpand { symbol: Symbol },
     /// Reserve a listed NFT for its buyer or renter (SPEC.md section 5.3).
     NftLock { symbol: Symbol, id: u64, price: u128, rent_blocks: Option<u64> },
     /// One of the transfers that pay for a locked NFT (SPEC.md section 5.4).
@@ -586,6 +589,7 @@ pub fn parse_l1_memo(memo: &str) -> Option<L1MemoAction> {
             .parse::<u64>()
             .ok()
             .map(|intent_id| L1MemoAction::FillIntent { intent_id }),
+        ["nft_expand", sym] => Some(L1MemoAction::NftExpand { symbol: Symbol::parse(sym).ok()? }),
         ["nft_claim", sym, id, price] => Some(L1MemoAction::NftLock {
             symbol: Symbol::parse(sym).ok()?,
             id: id.parse().ok()?,

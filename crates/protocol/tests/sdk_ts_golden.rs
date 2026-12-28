@@ -106,7 +106,8 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
     checked += 1;
 
     let nft_transfers = [
-        ("nft_reserve", "maker", TOKEN_CREATE_FEE_ACCOUNT, 2 * SYMBOL_RESERVE_HIVE_RAW, L1MemoAction::ReserveSymbol { symbol: sym("KNIGHT") }),
+        ("nft_reserve", "maker", CLAIM_FEE_ACCOUNT, 2 * SYMBOL_RESERVE_HIVE_RAW, L1MemoAction::ReserveSymbol { symbol: sym("KNIGHT") }),
+        ("nft_expand", "maker", CLAIM_FEE_ACCOUNT, 2 * SYMBOL_RESERVE_HIVE_RAW, L1MemoAction::NftExpand { symbol: sym("KNIGHT") }),
         ("nft_lock", "bob", CLAIM_FEE_ACCOUNT, required_claim_burn(10_000).unwrap(),
             L1MemoAction::NftLock { symbol: sym("KNIGHT"), id: 7, price: 10_000, rent_blocks: None }),
         ("nft_lock_rent", "bob", CLAIM_FEE_ACCOUNT, required_claim_burn(10_000).unwrap(),

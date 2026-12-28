@@ -10,6 +10,7 @@ import {
   buildNftMint,
   buildNftOpen,
   buildNftPayment,
+  buildNftExpand,
   buildNftReserveAndCreate,
   buildNftSetMeta,
   buildNftSetEditors,
@@ -84,6 +85,7 @@ export function goldenOps() {
   return {
     nft_reserve: nftReserve,
     nft_create: nftCreate,
+    nft_expand: buildNftExpand({ issuer: 'maker', symbol: 'KNIGHT', capacity: 10_001, add: 20_000 }),
     nft_add_types: buildNftAddTypes({ issuer: 'maker', ...nft, types: [
       { name: 'Sword', image: NFT_IMAGE, rarity: 'Common' },
       { name: 'Blade', image: NFT_IMAGE, metadata_uri: NFT_IMAGE, max_supply: 100 },

@@ -3,7 +3,7 @@
     "transfer",
     {
       "from": "maker",
-      "to": "hive-swap.com",
+      "to": "hive-swap-fees",
       "amount": "100.000 HIVE",
       "memo": "hivedex:reserve:KNIGHT"
     }
@@ -17,6 +17,15 @@
       ],
       "required_posting_auths": [],
       "json": "{\"op\":\"nft.create_collection\",\"symbol\":\"KNIGHT\",\"capacity\":10001,\"royalty_bps\":500,\"mutable_props\":true,\"metadata\":{\"name\":\"Knights\",\"icon_url\":\"ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\",\"website\":\"\",\"description\":\"\",\"metadata_uri\":\"\"},\"minters\":[\"knight.game\"],\"editors\":[\"knight.bot\"]}"
+    }
+  ],
+  "nft_expand": [
+    "transfer",
+    {
+      "from": "maker",
+      "to": "hive-swap-fees",
+      "amount": "100.000 HIVE",
+      "memo": "hivedex:nft_expand:KNIGHT"
     }
   ],
   "nft_add_types": [
