@@ -61,8 +61,8 @@ pub const SECURITY_V5_ACTIVATION_BLOCK: u64 = 112_770_000;
 pub const STAKED_ORDER_LIMITS_ACTIVATION_BLOCK: u64 = 112_810_000;
 
 /// NFT consensus upgrade height (SPEC.md section 5). **Placeholder:** no height is chosen yet; set the
-/// real one at release, at least 72 hours ahead. Blocks below this ignore every `nft.*` op and
-/// `hivedex:nft_*` memo identically to prior releases.
+/// real one at release, at least 72 hours ahead. Blocks below this ignore every `nft.*` op,
+/// `hivedex:nft_*` memo and `token.enable_staking` identically to prior releases.
 pub const NFT_ACTIVATION_BLOCK: u64 = 200_000_000;
 
 /// Blocks a finished order, claim, intent or unstake stays in consensus state: the history

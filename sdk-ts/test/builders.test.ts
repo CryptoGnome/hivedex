@@ -12,6 +12,7 @@ import {
   buildTokenDelegate,
   buildTokenIssue,
   buildTokenIssueMany,
+  buildTokenEnableStaking,
   buildTokenReserveAndCreate,
   buildTokenSetMeta,
   buildTokenStake,
@@ -113,6 +114,9 @@ test('every builder emits the exact shape the Rust parser expects', () => {
     memo: 'airdrop',
   });
   assert.deepEqual(activeJson(g.token_renounce_mint, 'alice'), { op: 'token.renounce_mint', symbol: 'PIZZA' });
+  assert.deepEqual(activeJson(g.token_enable_staking, 'alice'), {
+    op: 'token.enable_staking', symbol: 'PIZZA', unstake_cooldown_blocks: 28800,
+  });
   assert.deepEqual(activeJson(g.token_transfer_issuer, 'alice'), {
     op: 'token.transfer_issuer', symbol: 'PIZZA', new_issuer: 'bob',
   });
@@ -189,6 +193,9 @@ test('builders reject inputs the protocol would reject or ignore', () => {
   assert.throws(() => buildTokenReserveAndCreate({ ...create, symbol: 'HIVE' }));
   assert.throws(() => buildTokenReserveAndCreate({ ...create, mintable: false }));
   assert.throws(() => buildTokenReserveAndCreate({ ...create, unstakeCooldownBlocks: 100 }));
+  for (const unstakeCooldownBlocks of [0, 1199, 806401, 1200.5, NaN]) {
+    assert.throws(() => buildTokenEnableStaking({ issuer: 'alice', symbol: 'PIZZA', unstakeCooldownBlocks }));
+  }
 
   const order = { seller: 'alice', token: 'PIZZA', sellAmountRaw: '1', wantHiveRaw: '100', expiryBlock: 1 };
   assert.throws(() => buildOrderCreate({ ...order, wantHiveRaw: '99' }));

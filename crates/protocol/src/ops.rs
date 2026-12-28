@@ -81,7 +81,8 @@ pub enum ProtocolOp {
         /// Optional initial supply minted directly to creator on creation (on HP Delegation Fair Launches, capped at `0%..=20%` with `0%` default).
         #[serde(default, with = "opt_u128_str")]
         initial_supply: Option<u128>,
-        /// Immutable unstake/undelegate cooldown in blocks (`0` = staking disabled; or `1_200..=806_400`).
+        /// Unstake/undelegate cooldown in blocks (`1_200..=806_400`, then immutable; or `0` = staking disabled,
+        /// until `token.enable_staking`).
         #[serde(default)]
         unstake_cooldown_blocks: Option<u64>,
         #[serde(default)]
@@ -162,6 +163,9 @@ pub enum ProtocolOp {
         symbol: Symbol,
         metadata: TokenMetadata,
     },
+    /// Turn staking on for good for a token created without it (active from `NFT_ACTIVATION_BLOCK`).
+    #[serde(rename = "token.enable_staking")]
+    TokenEnableStaking { symbol: Symbol, unstake_cooldown_blocks: u64 },
     /// Lock liquid tokens into staked balance (instant; optional `to` stakes directly to another account).
     #[serde(rename = "token.stake")]
     TokenStake {

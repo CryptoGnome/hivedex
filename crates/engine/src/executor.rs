@@ -2213,7 +2213,9 @@ impl Engine {
                             {
                                 continue;
                             }
-                            if block.block_num < NFT_ACTIVATION_BLOCK && parsed.op.is_nft() {
+                            if block.block_num < NFT_ACTIVATION_BLOCK
+                                && (parsed.op.is_nft() || matches!(parsed.op, ProtocolOp::TokenEnableStaking { .. }))
+                            {
                                 continue;
                             }
                             let kind = op_kind_name(&parsed.op).to_string();
@@ -4148,6 +4150,30 @@ fn execute_protocol_op(
                 "token.meta_updated".into(),
                 sender.to_string(),
                 serde_json::json!({ "symbol": symbol.as_str() }),
+            ));
+        }
+
+        ProtocolOp::TokenEnableStaking { symbol, unstake_cooldown_blocks } => {
+            if !(MIN_UNSTAKE_COOLDOWN_BLOCKS..=MAX_UNSTAKE_COOLDOWN_BLOCKS).contains(unstake_cooldown_blocks) {
+                return Err(EngineError::Rejected("unstake_cooldown_blocks must be 1200..=806400".into()));
+            }
+            let mut tok = read_token_w(w, symbol.as_str())?
+                .ok_or_else(|| EngineError::Rejected("token not found".into()))?;
+            if tok.issuer != sender {
+                return Err(EngineError::Rejected("only issuer can enable staking".into()));
+            }
+            if tok.unstake_cooldown_blocks != 0 {
+                return Err(EngineError::Rejected("staking is already enabled for this token".into()));
+            }
+            tok.unstake_cooldown_blocks = *unstake_cooldown_blocks;
+            m.tokens.insert(symbol.as_str().to_string(), tok);
+            m.events.push((
+                "token.staking_enabled".into(),
+                sender.to_string(),
+                serde_json::json!({
+                    "symbol": symbol.as_str(),
+                    "unstake_cooldown_blocks": unstake_cooldown_blocks,
+                }),
             ));
         }
 
@@ -6375,6 +6401,7 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::TokenTransferMany { .. } => "token.transfer_many",
         ProtocolOp::TokenBurn { .. } => "token.burn",
         ProtocolOp::TokenSetMeta { .. } => "token.set_meta",
+        ProtocolOp::TokenEnableStaking { .. } => "token.enable_staking",
         ProtocolOp::TokenStake { .. } => "token.stake",
         ProtocolOp::TokenStakeMany { .. } => "token.stake_many",
         ProtocolOp::TokenUnstake { .. } => "token.unstake",

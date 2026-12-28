@@ -185,6 +185,11 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
             },
         ),
         (
+            "token_enable_staking",
+            "alice",
+            ProtocolOp::TokenEnableStaking { symbol: sym("PIZZA"), unstake_cooldown_blocks: 28_800 },
+        ),
+        (
             "token_stake",
             "alice",
             ProtocolOp::TokenStake { symbol: sym("PIZZA"), amount: 5_000, to: Some(acct("bob")) },

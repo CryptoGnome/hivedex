@@ -34,7 +34,7 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 
 ### 3.1 Tokens
 - **Symbol Reservation (L1 `transfer`):** Send `>= 50.000 HIVE` (`50_000` raw) to `@hive-swap.com` with memo `hivedex:reserve:<SYMBOL>`. Reserves `<SYMBOL>` for `from` for `1_000` blocks. Rejected while the symbol exists or another reservation is still active. Reservation and `token.create` can be batched in one atomic Hive L1 transaction.
-- **`token.create`:** Consumes the sender's active reservation. Immutable fields: `precision`, `max_supply`, `mintable`, optional `initial_supply` (minted to the creator; must be `> 0` if `!mintable` and there is no `hp_launch`), optional `unstake_cooldown_blocks` (`0` = staking disabled, or `1_200..=806_400`), optional `metadata`, optional `hp_launch` (§3.2).
+- **`token.create`:** Consumes the sender's active reservation. Immutable fields: `precision`, `max_supply`, `mintable`, optional `initial_supply` (minted to the creator; must be `> 0` if `!mintable` and there is no `hp_launch`), optional `unstake_cooldown_blocks` (`0` = staking disabled, which only `token.enable_staking` can change, or `1_200..=806_400`), optional `metadata`, optional `hp_launch` (§3.2).
 - **`token.issue`:** Issuer mints `amount > 0` to `to != @null` while `mintable` and `supply + amount <= max_supply`.
 - **`token.issue_many`:** (Active from `BATCH_TOKEN_OPS_ACTIVATION_BLOCK`.) Issuer atomically mints `1..=200` compact `[to, amount]` recipient entries (`amount > 0`, `to != @null`) while `mintable` and `supply + total <= max_supply`. Duplicate recipients are allowed and summed; emits one summary `token.issued_many` event (`symbol`, `total_amount`, `count`, `recipients`, `memo`).
 - **`token.renounce_mint`:** Issuer irreversibly sets `mintable = false`.
@@ -43,6 +43,7 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 - **`token.transfer_many`:** (Active from `BATCH_TOKEN_OPS_ACTIVATION_BLOCK`.) Atomically moves `1..=200` compact `[to, amount]` recipient entries (`amount > 0`, `to != sender`, `to != @null`) from `sender` when balance `>= total`. Duplicate recipients are allowed and summed; emits one summary `token.transferred_many` event (`symbol`, `total_amount`, `count`, `recipients`, `memo`).
 - **`token.burn`:** Burns `amount > 0` from `sender` and reduces `supply`.
 - **`token.set_meta`:** Issuer replaces `metadata`, at most once per `100` blocks.
+- **`token.enable_staking`:** (DRAFT, active from `NFT_BLOCK`, §5.) Issuer turns staking on for a token whose `unstake_cooldown_blocks` is `0`, by setting it to `1_200..=806_400`. It works once and cannot be undone, and changes nothing else: an HP launch without `stake_on_claim` keeps paying liquid tokens. Emits `token.staking_enabled` (`symbol`, `unstake_cooldown_blocks`).
 - **Staking & delegation** (only when `unstake_cooldown_blocks > 0`, zero protocol inflation):
   - **`token.stake`:** Liquid -> staked, optionally to another account (`to != @null`).
   - **`token.stake_many`:** (Active from `BATCH_TOKEN_OPS_ACTIVATION_BLOCK`.) Atomically stakes `1..=200` compact `[to, amount]` recipient entries (`amount > 0`, `to != @null`) from `sender`'s liquid balance when balance `>= total` and staking is enabled. Duplicate recipients are allowed and summed; updates O(1) staker reward debt and emits one summary `token.staked_many` event (`symbol`, `total_amount`, `count`, `recipients`, `memo`).
@@ -111,7 +112,7 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 
 ## 5. NFT Collections (DRAFT, not active)
 
-> **Status:** proposal for review. Nothing in this section is live, it is only partly implemented, and no activation height is chosen (the code holds a placeholder). Formats and limits may still change. `NFT_BLOCK` below stands for the future `NFT_ACTIVATION_BLOCK`. Before that height every `nft.*` op and `hivedex:nft_*` memo is ignored exactly as releases without NFT support ignore it, and nothing here changes any earlier `state_root`.
+> **Status:** proposal for review. Nothing in this section is live, it is only partly implemented, and no activation height is chosen (the code holds a placeholder). Formats and limits may still change. `NFT_BLOCK` below stands for the future `NFT_ACTIVATION_BLOCK`. Before that height every `nft.*` op, `hivedex:nft_*` memo and `token.enable_staking` (§3.1) is ignored exactly as earlier releases ignore it, and nothing here changes any earlier `state_root`.
 
 ### 5.1 Records & Limits
 

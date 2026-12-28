@@ -403,6 +403,24 @@ export function buildTokenRenounceMint(params: {
   });
 }
 
+/** Turn staking on for a token created without it (issuer's Active key). Works once: the cooldown can never change after. */
+export function buildTokenEnableStaking(params: {
+  issuer: string;
+  symbol: string;
+  unstakeCooldownBlocks: number;
+}): HiveCustomJsonTuple {
+  return makeCustomJson(params.issuer, {
+    op: 'token.enable_staking',
+    symbol: assertValidSymbol(params.symbol),
+    unstake_cooldown_blocks: assertInt(
+      params.unstakeCooldownBlocks,
+      'unstakeCooldownBlocks',
+      HIVEDEX_MIN_UNSTAKE_COOLDOWN_BLOCKS,
+      HIVEDEX_MAX_UNSTAKE_COOLDOWN_BLOCKS,
+    ),
+  });
+}
+
 export function buildTokenTransferIssuer(params: {
   issuer: string;
   symbol: string;

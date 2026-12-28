@@ -1,5 +1,5 @@
-//! NFT rules (SPEC.md §5), written before the implementation: every test is a way the feature
-//! could fail. Blocks of raw Hive operations go in, and only public results come out, so nothing
+//! NFT rules (SPEC.md §5) and `token.enable_staking` (§3.1), which starts at the same block. Written
+//! before the implementation: every test is a way the feature could fail. Blocks of raw Hive operations go in, and only public results come out, so nothing
 //! here depends on how the rules are implemented.
 //!
 //! "Refused" is checked exactly: a block whose ops are all refused must have the `state_root` of an
@@ -1329,4 +1329,137 @@ fn real_openings_follow_the_published_odds() {
     // 10,000 draws. Chi-squared with 2 degrees of freedom stays under 13.8 in 99.9% of fair runs.
     let chi: f64 = [(1, 7_000.0), (2, 2_500.0), (3, 500.0)].iter().map(|(t, e)| (got[t] - e) * (got[t] - e) / e).sum();
     assert!(chi < 13.8, "chi-squared {chi:.1}, got {got:?}");
+}
+
+// ---- Turning staking on for an existing token ---------------------------------------------------
+
+const MIN_CD: u64 = MIN_UNSTAKE_COOLDOWN_BLOCKS;
+
+fn enable(symbol: &str, cooldown: impl Into<Value>) -> Value {
+    json!({"op": "token.enable_staking", "symbol": symbol, "unstake_cooldown_blocks": cooldown.into()})
+}
+fn token(kind: &str, symbol: &str, amount: u64, over: Value) -> Value {
+    with(json!({"op": format!("token.{kind}"), "symbol": symbol, "amount": amount.to_string()}), over)
+}
+
+impl Sim {
+    /// Token `symbol` by `maker`, who holds all 1,000 of it. Staking is off unless `over` says otherwise.
+    #[track_caller]
+    fn coin(&mut self, symbol: &str, over: Value) {
+        self.reserve("maker", symbol, 50_000);
+        self.ok("maker", with(json!({"op": "token.create", "symbol": symbol, "precision": 0, "max_supply": "10000",
+            "initial_supply": "1000", "mintable": false}), over));
+    }
+
+    fn record(&self, symbol: &str) -> TokenRecord {
+        self.e.get_token(symbol).unwrap().unwrap()
+    }
+}
+
+#[test]
+fn staking_cannot_be_enabled_before_activation() {
+    let mut s = Sim::at(NFT_BLOCK - 5);
+    s.coin("COIN", json!({}));
+    s.no("maker", enable("COIN", MIN_CD));
+    let results = s.e.get_tx_results(&format!("tx{}", s.next - 1)).unwrap().unwrap_or_default();
+    assert!(results.is_empty(), "must be ignored, not refused");
+    s.skip(1);
+    s.no("maker", enable("COIN", MIN_CD));
+    assert_eq!(s.next, NFT_BLOCK);
+    s.ok("maker", enable("COIN", MIN_CD));
+}
+
+#[test]
+fn only_the_current_issuer_enables_staking_with_an_active_key() {
+    let mut s = Sim::at(NFT_BLOCK);
+    s.coin("COIN", json!({}));
+    s.ok("maker", token("transfer", "COIN", 900, json!({"to": "whale"})));
+    for who in ["whale", "mallory"] {
+        s.no(who, enable("COIN", MIN_CD));
+    }
+    s.no_tx(vec![posting("maker", enable("COIN", MIN_CD))]);
+    let hand_over = |symbol: &str, to: &str| json!({"op": "token.transfer_issuer", "symbol": symbol, "new_issuer": to});
+    s.ok("maker", hand_over("COIN", "studio"));
+    s.no("maker", enable("COIN", MIN_CD));
+    s.ok("studio", enable("COIN", MIN_CD));
+    // A token given to @null is frozen for good.
+    s.coin("GONE", json!({}));
+    s.ok("maker", hand_over("GONE", "null"));
+    s.no("maker", enable("GONE", MIN_CD));
+}
+
+#[test]
+fn the_cooldown_is_chosen_once_and_never_changes() {
+    let mut s = Sim::at(NFT_BLOCK);
+    s.coin("COIN", json!({}));
+    s.ok("maker", enable("COIN", 5_000));
+    s.coin("BORN", json!({"unstake_cooldown_blocks": 5_000}));
+    for symbol in ["COIN", "BORN"] {
+        for cooldown in [0, MIN_CD, 5_000, 5_001, MAX_UNSTAKE_COOLDOWN_BLOCKS] {
+            s.no("maker", enable(symbol, cooldown));
+        }
+        assert_eq!(s.record(symbol).unstake_cooldown_blocks, 5_000);
+    }
+}
+
+#[test]
+fn bad_cooldowns_and_unknown_tokens_are_refused() {
+    let mut s = Sim::new(); // has the NFT collection KNIGHT
+    s.coin("COIN", json!({}));
+    for bad in [json!(0), json!(MIN_CD - 1), json!(MAX_UNSTAKE_COOLDOWN_BLOCKS + 1), json!(u64::MAX), json!(-1), json!(1_200.5),
+        json!("5000"), Value::Null] {
+        s.no("maker", enable("COIN", bad));
+    }
+    s.no("maker", json!({"op": "token.enable_staking", "symbol": "COIN"}));
+    s.no("maker", enable("NOPE", MIN_CD));
+    s.no("maker", enable("KNIGHT", MIN_CD));
+    s.ok("maker", enable("COIN", MAX_UNSTAKE_COOLDOWN_BLOCKS));
+    s.coin("LEAST", json!({}));
+    s.ok("maker", enable("LEAST", MIN_CD));
+}
+
+#[test]
+fn enabling_staking_changes_nothing_else() {
+    let mut s = Sim::at(NFT_BLOCK);
+    s.coin("COIN", json!({"metadata": {"name": "Coin"}}));
+    s.coin("MINT", json!({"mintable": true}));
+    // A fair launch keeps paying its claims out as liquid tokens, as holders were told.
+    s.coin("FAIR", json!({"hp_launch": {"delegatee": "maker", "duration_blocks": 28_800, "start_delay_blocks": 0,
+        "emission_curve": "flat", "stake_on_claim": false}}));
+    for symbol in ["COIN", "MINT", "FAIR"] {
+        let before = s.record(symbol);
+        s.ok("maker", enable(symbol, 7_000));
+        assert_eq!(s.last("token.staking_enabled"), json!({"symbol": symbol, "unstake_cooldown_blocks": 7_000}));
+        assert_eq!(s.record(symbol), TokenRecord { unstake_cooldown_blocks: 7_000, ..before });
+        assert_eq!(s.e.get_balance("maker", symbol).unwrap(), 1_000);
+    }
+}
+
+#[test]
+fn staking_works_in_full_once_enabled() {
+    let mut s = Sim::at(NFT_BLOCK);
+    s.coin("COIN", json!({}));
+    s.ok("maker", token("transfer", "COIN", 300, json!({"to": "alice"})));
+    let all = |s: &mut Sim, allowed: bool| {
+        for (who, body) in [
+            ("alice", token("stake", "COIN", 200, json!({}))),
+            ("maker", json!({"op": "token.stake_many", "symbol": "COIN", "recipients": [["bob", "200"]]})),
+            ("alice", token("delegate", "COIN", 50, json!({"to": "carol"}))),
+            ("maker", token("distribute_stakers", "COIN", 100, json!({}))),
+            ("alice", json!({"op": "token.claim_stake_rewards", "symbol": "COIN"})),
+            ("alice", token("unstake", "COIN", 150, json!({}))),
+        ] {
+            if allowed { s.ok(who, body) } else { s.no(who, body) }
+        }
+    };
+    all(&mut s, false);
+    s.ok("maker", enable("COIN", MIN_CD));
+    all(&mut s, true);
+    // 300 - 200 staked + half of the 100 paid to stakers; the unstaked 150 return after exactly the cooldown.
+    let liquid = |s: &Sim| s.e.get_balance("alice", "COIN").unwrap();
+    assert_eq!(liquid(&s), 150);
+    s.skip(MIN_CD - 1);
+    assert_eq!(liquid(&s), 150);
+    s.skip(1);
+    assert_eq!(liquid(&s), 300);
 }

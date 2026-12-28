@@ -110,7 +110,8 @@ pub struct TokenRecord {
     #[serde(with = "u128_str")]
     pub supply: u128,
     pub mintable: bool,
-    /// Immutable unstake/undelegate cooldown in Hive blocks (`0` = staking disabled).
+    /// Unstake/undelegate cooldown in Hive blocks. `0` = staking disabled, which `token.enable_staking` can
+    /// change once; any other value is immutable.
     #[serde(default)]
     pub unstake_cooldown_blocks: u64,
     pub created_block: u64,

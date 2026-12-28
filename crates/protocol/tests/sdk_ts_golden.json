@@ -315,6 +315,17 @@
       "json": "{\"op\":\"token.set_meta\",\"symbol\":\"PIZZA\",\"metadata\":{\"name\":\"Hive Pizza v2\",\"icon_url\":\"https://hive.pizza/icon.png\",\"website\":\"https://hive.pizza\",\"description\":\"Updated description\",\"metadata_uri\":\"ipfs://QmUpdatedMeta\"}}"
     }
   ],
+  "token_enable_staking": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"token.enable_staking\",\"symbol\":\"PIZZA\",\"unstake_cooldown_blocks\":28800}"
+    }
+  ],
   "token_stake": [
     "custom_json",
     {
