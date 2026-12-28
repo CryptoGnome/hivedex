@@ -211,6 +211,9 @@ pub struct BalanceState {
     /// stock was counted, and while `sell_only_at_profit` is off.
     #[serde(default)]
     pub cost_lots: Option<BTreeMap<i32, CostLot>>,
+    /// Most tokens in stock since they were counted: `stock_sell_power` goes by the share left.
+    #[serde(default)]
+    pub stock_top_raw: u128,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -232,6 +235,27 @@ impl BalanceState {
         let lot = lots.entry(step).or_default();
         lot.hive_raw = lot.hive_raw.saturating_add(hive_raw);
         lot.tokens_raw = lot.tokens_raw.saturating_add(tokens_raw);
+        self.stock_top_raw = self.stock_top_raw.max(self.stock().1);
+    }
+
+    /// The HIVE paid for the tokens in stock, and their number. Zero while not counted.
+    pub fn stock(&self) -> (u128, u128) {
+        self.cost_lots.iter().flat_map(|lots| lots.values()).fold((0, 0), |(hive, tokens), l| {
+            (l.hive_raw.saturating_add(hive), l.tokens_raw.saturating_add(tokens))
+        })
+    }
+
+    /// Unit cost of the `nth` token in stock, cheapest first; of the dearest one past the end.
+    pub fn cost_of_nth(&self, mut nth: u128) -> f64 {
+        let mut cost = 0.0;
+        for lot in self.cost_lots.iter().flat_map(|lots| lots.values()) {
+            cost = lot.hive_raw as f64 / lot.tokens_raw as f64;
+            if nth <= lot.tokens_raw {
+                break;
+            }
+            nth -= lot.tokens_raw;
+        }
+        cost
     }
 
     /// Tokens that cost more than `unit_price` (raw HIVE per raw token). All while not counted.
@@ -257,6 +281,7 @@ impl TokenMarketState {
         if tokens_raw > 0 {
             b.unpriced_sales_top = b.unpriced_sales_top.max(hive_raw as f64 / tokens_raw as f64);
         }
+        b.stock_top_raw = b.stock_top_raw.max(b.stock().1);
         let mut sold = tokens_raw;
         while let Some(mut lot) = b.cost_lots.as_mut().filter(|_| sold > 0).and_then(|l| l.first_entry()) {
             let lot_ref = lot.get_mut();

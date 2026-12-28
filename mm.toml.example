@@ -63,6 +63,11 @@ post_bid_ladder = true
 # moving tokens out of the account, turn it off and on again to recount.
 # sell_only_at_profit = true
 
+# Optional, needs the two settings above: also sell stock that is large next to the HIVE budget, 10% of
+# it at a time. The price starts just above cost, rises as the stock sells and is never below the
+# traded average of the last 24 hours. Bids stay below these orders.
+# stock_sell_power = 6.0           # At 6: +12% once half is sold, +47% at 90%. Lower = steeper (0 = off)
+
 # Optional HP-Delegation Fair Launch adaptive pricing:
 # Dynamically updates fair price every poll cycle from live delegated HP,
 # exact curve daily emissions, circulating supply, and remaining HIVE budget.

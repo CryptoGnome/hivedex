@@ -569,6 +569,84 @@ pub fn build_market_ladder_with_context(
     }
 }
 
+/// `stock_sell_power`: five orders of 2% of the stock each, on top of the balance-sized ladder.
+///
+/// Their price starts at cost plus `min_spread_bps` and rises as the stock shrinks, and is never
+/// below `market_price_hive`, the traded average of the last day. Orders or faked trades of others
+/// can at most take it back to these steps. Balance pricing alone would sell almost none of a stock
+/// that is large next to its HIVE.
+pub fn add_stock_rungs(
+    cfg: &ResolvedMarketConfig,
+    st: &TokenMarketState,
+    plan: &mut LadderPlan,
+    token_precision: u8,
+    stock_raw: u128,
+    min_ask_hive_raw: u128,
+    market_price_hive: Option<f64>,
+) {
+    let (paid_raw, counted_raw) = st.balance.stock();
+    let token_budget = parse_decimal_to_raw(&cfg.token_budget_str, token_precision);
+    let (Some(power), Ok(token_budget_raw)) = (cfg.stock_sell_power, token_budget) else {
+        return;
+    };
+    if !cfg.post_ask_ladder || counted_raw == 0 {
+        return;
+    }
+    let for_sale_raw = if token_budget_raw > 0 { stock_raw.min(token_budget_raw) } else { stock_raw };
+    // Tokens that came in without a purchase count as the cheapest, as in the ladder.
+    let uncounted_raw = stock_raw.saturating_sub(counted_raw);
+    let most_raw = st.balance.stock_top_raw.max(counted_raw);
+    let average_cost = paid_raw as f64 / counted_raw as f64;
+    let hive_per_raw = 10f64.powi(token_precision as i32) / 1_000.0;
+    let margin = 1.0 + (cfg.min_spread_bps as f64) / 10_000.0;
+    let mut listed_raw: u128 = plan.ask_rungs.iter().map(|r| r.sell_tokens_raw).sum();
+    for i in 0..5 {
+        let tokens_raw = (most_raw / 50).min(for_sale_raw.saturating_sub(listed_raw));
+        let left_raw = counted_raw.saturating_sub(listed_raw.saturating_sub(uncounted_raw)).max(1);
+        let step = (most_raw as f64 / left_raw as f64).powf(1.0 / power);
+        listed_raw += tokens_raw;
+        // Every token of an order has to earn its cost, so the dearest one counts.
+        let cost = st.balance.cost_of_nth(listed_raw.saturating_sub(uncounted_raw)).max(average_cost);
+        let price_hive = (cost * hive_per_raw * margin * step).max(market_price_hive.unwrap_or(0.0));
+        let want_hive_raw = (tokens_raw as f64 * price_hive / hive_per_raw).ceil() as u128;
+        if tokens_raw == 0 || want_hive_raw < min_ask_hive_raw {
+            break;
+        }
+        plan.ask_rungs.push(TargetAskRung {
+            level: cfg.ladder_levels + i,
+            offset_bps: 0,
+            price_hive,
+            sell_tokens_raw: tokens_raw,
+            want_hive_raw,
+        });
+    }
+}
+
+/// Keep our bids below all of our own sell orders, planned or on the book (`own_ask_hive`). Stock
+/// is sold at the market price even while our own price is still higher, and buying it from us to
+/// sell it back must not pay.
+pub fn cap_bids_below_own_asks(
+    cfg: &ResolvedMarketConfig,
+    plan: &mut LadderPlan,
+    token_precision: u8,
+    own_ask_hive: Option<f64>,
+) {
+    let lowest = plan
+        .ask_rungs
+        .iter()
+        .map(|r| r.price_hive)
+        .chain(own_ask_hive)
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    let cap = lowest * (1.0 - (cfg.min_spread_bps as f64) / 10_000.0);
+    let tok_scale = 10f64.powi(token_precision as i32);
+    for bid in &mut plan.bid_rungs {
+        let at_cap = (bid.total_hive_raw as f64 / 1_000.0 / cap * tok_scale).ceil() as u128;
+        bid.total_tokens_raw = bid.total_tokens_raw.max(at_cap);
+        bid.remaining_tokens_raw = bid.total_tokens_raw;
+    }
+}
+
 /// Compute a block-by-block capital-preserving fair price for an HP Delegation Fair Launch token.
 ///
 /// Combines two live on-chain fundamentals:
@@ -1068,6 +1146,7 @@ mod tests {
             max_price_hive: None,
             balance_price_power: None,
             sell_only_at_profit: false,
+            stock_sell_power: None,
         };
         ResolvedMarketConfig::from_file_entry(&entry, &StrategyDefaults::default()).unwrap()
     }
@@ -1674,6 +1753,7 @@ mod tests {
             max_price_hive: None,
             balance_price_power: None,
             sell_only_at_profit: false,
+            stock_sell_power: None,
         };
         let resolve = |tb: &str| ResolvedMarketConfig::from_file_entry(&entry(tb), &StrategyDefaults::default());
         let asks = |cfg: &ResolvedMarketConfig, precision: u8| {
@@ -2035,5 +2115,237 @@ mod tests {
         assert!(read("sell_only_at_profit = true").sell_only_at_profit);
         // The settings of v0.9.5 are gone; a file that still has them loads.
         assert!(read("paced_daily_bps = 500").balance_price_power.is_none());
+    }
+
+    // --- Selling old stock in steps (`stock_sell_power`): every way it could fail ---
+    //  1. stock is sold below its cost: mixed batches, rounding, tokens that came in for free
+    //  2. too much is on the book at once, or more than is held or than `token_budget`
+    //  3. someone buys our stock and sells it back to our own bids at a profit
+    //  4. a cheap order or fake trades of others pull the price below the steps
+    //  5. the market price or balance cannot be read, and stock goes out cheaply or good orders are
+    //     cancelled (also checked through `poll_once` in main.rs)
+    //  6. the price does not rise while stock sells, or forgets how much was sold after a restart
+    //  7. a few cheap leftovers block the old stock, or new purchases stop being resold
+    //  8. a market without the setting changes, or a careless setting is taken literally
+    //  9. orders are cancelled and posted again and again although nothing happened
+
+    fn stock_cfg() -> ResolvedMarketConfig {
+        ResolvedMarketConfig { sell_only_at_profit: true, stock_sell_power: Some(6.0), ..balance_cfg() }
+    }
+
+    /// 40,000 tokens that cost 0.125 each; our price is 0.1.
+    fn stock_state() -> TokenMarketState {
+        let mut st = balance_state();
+        st.balance.cost_lots = Some(Default::default());
+        st.balance.add_cost(5_000_000, HELD);
+        st
+    }
+
+    /// The plan `poll_once` works with. `market` is the traded average, `outside` the cheapest order
+    /// of others.
+    fn stock_plan(
+        cfg: &ResolvedMarketConfig,
+        st: &TokenMarketState,
+        held: u128,
+        market: Option<f64>,
+        outside: Option<f64>,
+    ) -> LadderPlan {
+        let floor = market.map(|m| outside.map_or(m, |o| o.min(m)));
+        let mut plan = build_market_ladder_with_context(cfg, st, 3, held, &[], T0, 100, outside, floor);
+        add_stock_rungs(cfg, st, &mut plan, 3, held, 100, market);
+        cap_bids_below_own_asks(cfg, &mut plan, 3, None);
+        plan
+    }
+
+    fn lowest_ask(plan: &LadderPlan) -> &TargetAskRung {
+        plan.ask_rungs.iter().min_by(|a, b| a.price_hive.total_cmp(&b.price_hive)).unwrap()
+    }
+
+    fn best_bid(plan: &LadderPlan) -> f64 {
+        plan.bid_rungs
+            .iter()
+            .map(|b| b.total_hive_raw as f64 / b.total_tokens_raw as f64)
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn stock_is_offered_a_tenth_at_a_time_from_just_above_cost() {
+        let (cfg, st) = (stock_cfg(), stock_state());
+        for market in [None, Some(0.05), Some(0.12)] {
+            let plan = stock_plan(&cfg, &st, HELD, market, Some(0.02));
+            let first = lowest_ask(&plan).price_hive;
+            assert!((0.125 * 1.0075..0.1262).contains(&first), "{market:?}: {first}");
+            let total: u128 = plan.ask_rungs.iter().map(|r| r.sell_tokens_raw).sum();
+            assert!((HELD / 10..HELD / 9).contains(&total), "{market:?}: {total}");
+            assert!(plan.ask_rungs.iter().all(|r| r.price_hive < 0.13), "10% raises it by 2%");
+        }
+        // Above the steps, stock goes at the traded average.
+        assert!(lowest_ask(&stock_plan(&cfg, &st, HELD, Some(0.2), Some(0.02))).price_hive >= 0.2);
+        // Never more than is held, or than the token budget.
+        for (held, budget) in [(1_000_000, "0"), (HELD, "1000")] {
+            let cfg = ResolvedMarketConfig { token_budget_str: budget.into(), ..stock_cfg() };
+            let plan = stock_plan(&cfg, &st, held, None, None);
+            assert!(plan.ask_rungs.iter().map(|r| r.sell_tokens_raw).sum::<u128>() <= 1_000_000);
+        }
+        // Nothing is sold before its cost is known, or with sell orders off.
+        let unknown = balance_state();
+        assert!(stock_plan(&cfg, &unknown, HELD, None, None).ask_rungs.is_empty());
+        let no_asks = ResolvedMarketConfig { post_ask_ladder: false, ..stock_cfg() };
+        assert!(stock_plan(&no_asks, &st, HELD, None, None).ask_rungs.is_empty());
+    }
+
+    #[test]
+    fn stock_price_rises_as_it_sells_and_survives_a_restart() {
+        let cfg = stock_cfg();
+        let (mut st, mut held, mut paid) = (stock_state(), HELD, 0u128);
+        let mut at = Vec::new();
+        for (share_left, raise) in [(0.5, 1.12), (0.1, 1.47)] {
+            while held as f64 > HELD as f64 * share_left {
+                let plan = stock_plan(&cfg, &st, held, None, None);
+                let ask = lowest_ask(&plan);
+                st.credit_sale(ask.want_hive_raw, ask.sell_tokens_raw);
+                held -= ask.sell_tokens_raw;
+                paid += ask.want_hive_raw;
+                // Saved and loaded after every sale, as the bot does.
+                st = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+            }
+            let price = lowest_ask(&stock_plan(&cfg, &st, held, None, None)).price_hive;
+            let expected = 0.125 * 1.0075 * raise;
+            assert!((price / expected - 1.0).abs() < 0.02, "{share_left}: {price}, expected {expected}");
+            at.push(format!("{:.0}% sold: {price:.4}", (1.0 - share_left) * 100.0));
+        }
+        println!("stock that cost 0.125: {}; {} HIVE taken in", at.join(", "), paid / 1_000);
+        // State of v0.9.6 has no record of the most stock held: it starts from today's stock.
+        let old = serde_json::to_string(&stock_state()).unwrap().replace(r#","stock_top_raw":40000000"#, "");
+        assert!(!old.contains("stock_top_raw"));
+        let mut st: TokenMarketState = serde_json::from_str(&old).unwrap();
+        assert!(lowest_ask(&stock_plan(&cfg, &st, HELD, None, None)).price_hive < 0.1262);
+        st.credit_sale(2_600_000, HELD / 2);
+        assert!(lowest_ask(&stock_plan(&cfg, &st, HELD / 2, None, None)).price_hive > 0.138);
+    }
+
+    #[test]
+    fn stock_leftovers_of_cheap_batches_neither_block_it_nor_go_below_cost() {
+        let cfg = stock_cfg();
+        // 0.3 to 3,000 tokens at 0.08 next to the old stock, some without any cost, and a few dear ones.
+        for (cheap, free) in [(300, 0), (30_000, 0), (3_000_000, 0), (300, 500_000), (3_000_000, 5_000_000)] {
+            let mut st = stock_state();
+            st.balance.add_cost(cheap * 80 / 1_000, cheap);
+            st.balance.add_cost(200_000, 1_000_000); // 1,000 at 0.2
+            st.fair_price_hive = 0.07;
+            let held = HELD + cheap + free + 1_000_000;
+            let plan = stock_plan(&cfg, &st, held, None, None);
+            // Whoever takes every order, cheapest first, never gets a batch below its cost.
+            let mut asks = plan.ask_rungs.clone();
+            asks.sort_by(|a, b| a.price_hive.total_cmp(&b.price_hive));
+            assert!(asks.iter().filter(|a| a.price_hive > 0.12 && a.price_hive < 0.135).count() >= 4, "{asks:?}");
+            for a in asks {
+                let unit = a.want_hive_raw as f64 / a.sell_tokens_raw as f64;
+                let sellable = held - st.balance.tokens_costing_more(unit);
+                assert!(a.sell_tokens_raw <= sellable, "cheap {cheap}, free {free}: {a:?}");
+            }
+        }
+        // A fresh cheap batch is still resold by the ladder, as without the setting.
+        let mut st = stock_state();
+        st.balance.add_cost(270_000, 3_000_000); // 3,000 at 0.09
+        let with = stock_plan(&cfg, &st, HELD + 3_000_000, None, None);
+        let off = ResolvedMarketConfig { stock_sell_power: None, ..stock_cfg() };
+        let without = stock_plan(&off, &st, HELD + 3_000_000, None, None);
+        assert!(without.ask_rungs[0].price_hive < 0.105);
+        assert_eq!(format!("{:?}", without.ask_rungs), format!("{:?}", &with.ask_rungs[..without.ask_rungs.len()]));
+    }
+
+    #[test]
+    fn stock_our_bids_stay_below_our_own_orders() {
+        let cfg = stock_cfg();
+        let mut st = stock_state();
+        // Right after a peak: our price is 0.16, trades have come down to 0.14.
+        st.fair_price_hive = 0.16;
+        let plan = stock_plan(&cfg, &st, HELD, Some(0.14), Some(0.17));
+        assert!(!plan.bid_rungs.is_empty() && best_bid(&plan) < lowest_ask(&plan).price_hive * 0.993);
+        // An order still on the book from before counts too.
+        let mut plan = stock_plan(&cfg, &st, HELD, Some(0.2), Some(0.3));
+        assert!(best_bid(&plan) > 0.15);
+        let hive: u128 = plan.bid_rungs.iter().map(|b| b.remaining_hive_raw).sum();
+        cap_bids_below_own_asks(&cfg, &mut plan, 3, Some(0.13));
+        assert!(best_bid(&plan) < 0.13 * 0.993);
+        assert_eq!(hive, plan.bid_rungs.iter().map(|b| b.remaining_hive_raw).sum::<u128>());
+        assert!(plan.bid_rungs.iter().all(|b| b.remaining_tokens_raw == b.total_tokens_raw));
+    }
+
+    #[test]
+    fn stock_nobody_profits_from_buying_it_and_selling_it_back() {
+        // `fake`: the attacker sets the traded average and the cheapest order of others at will and
+        // for free before every trade. Otherwise both follow a market that wanders on its own.
+        let mut best = [f64::MIN; 2];
+        for (kind, fake) in [false, true].into_iter().enumerate() {
+            for seed in 1..=400u64 {
+                let cfg = stock_cfg();
+                let mut st = stock_state();
+                let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let mut next = |n: u64| {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    rng % n
+                };
+                st.fair_price_hive = 0.08 + next(100) as f64 / 1_000.0;
+                let mut market = 0.08 + next(120) as f64 / 1_000.0;
+                let (mut hive, mut tokens) = (0i128, 0u128);
+                for _ in 0..60 {
+                    if fake {
+                        market = 0.05 + next(250) as f64 / 1_000.0;
+                    } else if next(4) == 0 {
+                        market *= 0.98 + next(41) as f64 / 1_000.0;
+                    }
+                    let plan = stock_plan(&cfg, &st, HELD - tokens, Some(market), Some(market));
+                    let most = 100 + u128::from(next(60_000));
+                    if next(2) == 0 {
+                        let ask = lowest_ask(&plan);
+                        let h = ask.want_hive_raw.min(most);
+                        let t = ask.sell_tokens_raw * h / ask.want_hive_raw;
+                        st.credit_sale(h, t);
+                        apply_unpriced_sales(&cfg, &mut st, 1_000.0);
+                        hive -= h as i128;
+                        tokens += t;
+                    } else if let Some(bid) = plan.bid_rungs.first() {
+                        // Only what was bought here: this is about the round trip.
+                        let t = tokens.min(bid.total_tokens_raw * bid.total_hive_raw.min(most) / bid.total_hive_raw);
+                        let h = bid.total_hive_raw * t / bid.total_tokens_raw;
+                        charge_balance_price(&cfg, &mut st, h);
+                        st.net_hive_spent_raw += h;
+                        st.balance.add_cost(h, t);
+                        hive += h as i128;
+                        tokens -= t;
+                    }
+                    best[kind] = best[kind].max(hive as f64 / 1_000.0);
+                }
+            }
+        }
+        println!("best round trip of 400 traders, before fees: {:.3} HIVE; of 400 who fake the market for free: {:.3} HIVE", best[0], best[1]);
+        assert!(best[0] <= 1.0, "{best:?}");
+        // Faked prices cost trading fees in reality; even free, less than one 15-minute pause limit.
+        assert!(best[1] <= 25.0, "{best:?}");
+    }
+
+    #[test]
+    fn stock_setting_is_clamped_needs_the_other_two_and_is_off_by_default() {
+        let read = |v: &str| {
+            let file: crate::config::MmFileConfig = toml::from_str(&format!(
+                "[[markets]]\nsymbol = \"JIMMY\"\ninitial_price_hive = 0.01\nhive_budget = \"10\"\ntoken_budget = \"1\"\n{v}"
+            ))
+            .unwrap();
+            ResolvedMarketConfig::from_file_entry(&file.markets[0], &file.defaults).unwrap().stock_sell_power
+        };
+        let both = "balance_price_power = 3.0\nsell_only_at_profit = true\n";
+        for off in ["", "stock_sell_power = 0.0", "stock_sell_power = -6.0", "stock_sell_power = nan"] {
+            assert!(read(&format!("{both}{off}")).is_none(), "{off}");
+        }
+        assert!(read("stock_sell_power = 6.0").is_none());
+        assert!(read("sell_only_at_profit = true\nstock_sell_power = 6.0").is_none());
+        assert!(read("balance_price_power = 3.0\nstock_sell_power = 6.0").is_none());
+        assert_eq!(read(&format!("{both}stock_sell_power = 6")), Some(6.0));
+        assert_eq!(read(&format!("{both}stock_sell_power = 900.0")), Some(20.0));
+        assert_eq!(read(&format!("{both}stock_sell_power = 0.1")), Some(1.0));
     }
 }

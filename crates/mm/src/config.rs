@@ -170,6 +170,11 @@ pub struct MarketFileConfig {
     /// Never offer a batch of tokens for less than the bot paid for it (plus `min_spread_bps`).
     #[serde(default)]
     pub sell_only_at_profit: bool,
+    /// Sell stock beyond what balance pricing offers: 10% of it at a time, from just above cost and
+    /// dearer as it sells. The lower, the steeper: at 6, 12% dearer once half is sold. Clamped to
+    /// 1..=20; off when absent or 0, and without the two settings above.
+    #[serde(default)]
+    pub stock_sell_power: Option<f64>,
 }
 
 fn default_zero_str() -> String {
@@ -204,6 +209,7 @@ pub struct ResolvedMarketConfig {
     pub max_price_hive: f64,
     pub balance_price_power: Option<f64>,
     pub sell_only_at_profit: bool,
+    pub stock_sell_power: Option<f64>,
 }
 
 impl ResolvedMarketConfig {
@@ -311,6 +317,11 @@ impl ResolvedMarketConfig {
                 .filter(|p| p.is_finite() && *p > 0.0)
                 .map(|p| p.clamp(1.0, 10.0)),
             sell_only_at_profit: entry.sell_only_at_profit,
+            stock_sell_power: entry
+                .stock_sell_power
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .filter(|_| entry.sell_only_at_profit && entry.balance_price_power.is_some_and(|b| b > 0.0))
+                .map(|p| p.clamp(1.0, 20.0)),
         })
     }
 }
