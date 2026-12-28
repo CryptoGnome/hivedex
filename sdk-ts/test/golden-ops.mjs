@@ -12,6 +12,7 @@ import {
   buildNftPayment,
   buildNftReserveAndCreate,
   buildNftSetMeta,
+  buildNftSetEditors,
   buildNftSetMinters,
   buildNftSetPack,
   buildNftSetProps,
@@ -75,6 +76,7 @@ export function goldenOps() {
     mutableProps: true,
     metadata: { name: 'Knights', icon_url: NFT_IMAGE },
     minters: ['knight.game'],
+    editors: ['knight.bot'],
   });
   const [nftFill, nftFee, nftRoyalty] = buildNftPayment({ buyer: 'bob', item: LOCKED_NFT });
   const nft = { symbol: 'KNIGHT' };
@@ -92,6 +94,8 @@ export function goldenOps() {
     ] }),
     nft_set_props: buildNftSetProps({ sender: 'knight.game', ...nft, items: [{ id: 1, stats: { level: 13 } }, { id: 2, props: 'a note' }] }),
     nft_set_minters: buildNftSetMinters({ issuer: 'maker', ...nft, minters: ['knight.game'] }),
+    nft_set_editors: buildNftSetEditors({ issuer: 'maker', ...nft, editors: ['knight.bot'] }),
+    nft_set_props_posting: buildNftSetProps({ sender: 'knight.bot', ...nft, items: [{ id: 1, props: 'a note' }], authority: 'posting' }),
     nft_set_meta: buildNftSetMeta({ issuer: 'maker', ...nft, metadata: { name: 'Knights 2' } }),
     nft_close_mint: buildNftCloseMint({ issuer: 'maker', ...nft }),
     nft_transfer_issuer: buildNftTransferIssuer({ issuer: 'maker', ...nft, newIssuer: 'studio' }),

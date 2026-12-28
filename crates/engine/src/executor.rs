@@ -4770,6 +4770,7 @@ fn execute_protocol_op(
         | ProtocolOp::NftMint { .. }
         | ProtocolOp::NftSetProps { .. }
         | ProtocolOp::NftSetMinters { .. }
+        | ProtocolOp::NftSetEditors { .. }
         | ProtocolOp::NftSetMeta { .. }
         | ProtocolOp::NftCloseMint { .. }
         | ProtocolOp::NftTransferIssuer { .. }
@@ -4779,7 +4780,7 @@ fn execute_protocol_op(
         | ProtocolOp::NftUnlist { .. }
         | ProtocolOp::NftSetPack { .. }
         | ProtocolOp::NftOpen { .. } => {
-            let (changes, events) = nft::execute(w, block_num, block_id, sender, &parsed.op)?;
+            let (changes, events) = nft::execute(w, block_num, block_id, sender, parsed.posting, &parsed.op)?;
             if let ProtocolOp::NftCreateCollection { symbol, .. } = &parsed.op {
                 m.reservations_del.insert(symbol.as_str().to_string());
             }
@@ -6394,6 +6395,7 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::NftMint { .. } => "nft.mint",
         ProtocolOp::NftSetProps { .. } => "nft.set_props",
         ProtocolOp::NftSetMinters { .. } => "nft.set_minters",
+        ProtocolOp::NftSetEditors { .. } => "nft.set_editors",
         ProtocolOp::NftSetMeta { .. } => "nft.set_meta",
         ProtocolOp::NftCloseMint { .. } => "nft.close_mint",
         ProtocolOp::NftTransferIssuer { .. } => "nft.transfer_issuer",

@@ -500,6 +500,7 @@ pub struct NftCollectionRecord {
     pub royalty_bps: u16,
     pub mutable_props: bool,
     pub minters: Vec<String>,
+    pub editors: Vec<String>,
     pub mint_closed: bool,
     /// Capacity units in use; never above `capacity`.
     pub used: u64,

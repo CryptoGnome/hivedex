@@ -16,7 +16,7 @@
         "maker"
       ],
       "required_posting_auths": [],
-      "json": "{\"op\":\"nft.create_collection\",\"symbol\":\"KNIGHT\",\"capacity\":10001,\"royalty_bps\":500,\"mutable_props\":true,\"metadata\":{\"name\":\"Knights\",\"icon_url\":\"ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\",\"website\":\"\",\"description\":\"\",\"metadata_uri\":\"\"},\"minters\":[\"knight.game\"]}"
+      "json": "{\"op\":\"nft.create_collection\",\"symbol\":\"KNIGHT\",\"capacity\":10001,\"royalty_bps\":500,\"mutable_props\":true,\"metadata\":{\"name\":\"Knights\",\"icon_url\":\"ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\",\"website\":\"\",\"description\":\"\",\"metadata_uri\":\"\"},\"minters\":[\"knight.game\"],\"editors\":[\"knight.bot\"]}"
     }
   ],
   "nft_add_types": [
@@ -72,6 +72,28 @@
       ],
       "required_posting_auths": [],
       "json": "{\"op\":\"nft.set_minters\",\"symbol\":\"KNIGHT\",\"minters\":[\"knight.game\"]}"
+    }
+  ],
+  "nft_set_editors": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "maker"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.set_editors\",\"symbol\":\"KNIGHT\",\"editors\":[\"knight.bot\"]}"
+    }
+  ],
+  "nft_set_props_posting": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [],
+      "required_posting_auths": [
+        "knight.bot"
+      ],
+      "json": "{\"op\":\"nft.set_props\",\"symbol\":\"KNIGHT\",\"items\":[{\"id\":1,\"props\":\"a note\"}]}"
     }
   ],
   "nft_set_meta": [

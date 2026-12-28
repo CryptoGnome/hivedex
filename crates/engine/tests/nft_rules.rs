@@ -26,6 +26,16 @@ fn op(sender: &str, body: Value) -> HiveOperation {
     })
 }
 
+/// The same op signed with the Posting key.
+fn posting(sender: &str, body: Value) -> HiveOperation {
+    HiveOperation::CustomJson(CustomJsonOp {
+        id: PROTOCOL_ID.into(),
+        required_auths: vec![],
+        required_posting_auths: vec![sender.into()],
+        json: body.to_string(),
+    })
+}
+
 fn pay_in(asset: L1Asset, from: &str, to: &str, raw: u128, memo: &str) -> HiveOperation {
     HiveOperation::Transfer(L1TransferOp {
         from: from.into(),
@@ -252,6 +262,9 @@ fn close() -> Value {
 fn minters(m: Value) -> Value {
     json!({"op": "nft.set_minters", "symbol": "KNIGHT", "minters": m})
 }
+fn editors(e: Value) -> Value {
+    json!({"op": "nft.set_editors", "symbol": "KNIGHT", "editors": e})
+}
 
 fn lock_fee(price: u128) -> u128 {
     (price * 10).div_ceil(10_000).max(1)
@@ -291,7 +304,9 @@ fn nothing_nft_has_any_effect_before_activation() {
         collection("KNIGHT", json!({})), add_types(json!([{"name": "A", "image": IMG}])), mint1("alice", 1),
         props(1, "x"), transfer(&[1], "bob"), burn(&[1]), list(&[1], 1_000, 112_901_000), unlist(&[1]), open(&[1]),
         set_pack(1, 1, json!([[2, 1]])), issuer("bob"), close(), minters(json!([])),
+        editors(json!([])),
     ] {
+        s.no_tx(vec![posting("maker", body.clone())]);
         s.no("maker", body);
     }
     let mut memos = full("bob", 1);
@@ -310,19 +325,14 @@ fn activation_starts_exactly_at_its_block() {
 }
 
 #[test]
-fn every_op_needs_active_authority() {
+fn every_op_except_an_editors_needs_active_authority() {
     let mut s = Sim::with_nfts(1);
     let exp = s.next + 500;
     for (who, body) in [
         ("maker", mint1("alice", 1)), ("maker", close()), ("maker", issuer("bob")), ("maker", minters(json!([]))),
         ("game", props(1, "x")), ("alice", transfer(&[1], "bob")), ("alice", burn(&[1])), ("alice", list(&[1], 1_000, exp)),
     ] {
-        s.no_tx(vec![HiveOperation::CustomJson(CustomJsonOp {
-            id: PROTOCOL_ID.into(),
-            required_auths: vec![],
-            required_posting_auths: vec![who.into()],
-            json: body.to_string(),
-        })]);
+        s.no_tx(vec![posting(who, body)]);
     }
 }
 
@@ -378,6 +388,7 @@ fn bad_collection_settings_are_refused() {
         json!({"metadata": {"name": "K", "icon_url": "https://example.com/a.png"}}),
         json!({"metadata": {"name": "K", "metadata_uri": "https://example.com/a.json"}}),
         json!({"minters": eleven}), json!({"minters": ["game", "game"]}), json!({"minters": ["null"]}),
+        json!({"editors": eleven}), json!({"editors": ["bot", "bot"]}), json!({"editors": ["null"]}),
     ] {
         s.no("maker", collection("KNIGHT", bad));
     }
@@ -390,7 +401,7 @@ fn only_the_issuer_controls_a_collection() {
     let meta = json!({"op": "nft.set_meta", "symbol": "KNIGHT", "metadata": {"name": "New"}});
     for who in ["game", "alice", "mallory"] {
         for body in [add_types(json!([{"name": "A", "image": IMG}])), set_pack(1, 1, json!([[2, 1]])), close(),
-            minters(json!([who])), issuer(who), meta.clone()] {
+            minters(json!([who])), editors(json!([who])), issuer(who), meta.clone()] {
             s.no(who, body);
         }
     }
@@ -675,6 +686,127 @@ fn props_change_only_when_the_collection_allows_it() {
     s.ok("maker", with(add_types(json!([{"name": "A", "image": IMG}])), json!({"symbol": "FIXED"})));
     s.ok("maker", with(mint1("alice", 1), json!({"symbol": "FIXED"})));
     s.no("maker", with(props(1, "x"), json!({"symbol": "FIXED"})));
+}
+
+/// `with_nfts(2)` where `bot` is an editor.
+fn with_bot() -> Sim {
+    let mut s = Sim::with_nfts(2);
+    s.ok("maker", editors(json!(["bot"])));
+    s
+}
+
+#[test]
+fn an_editor_changes_stats_with_either_key() {
+    let mut s = with_bot();
+    s.ok_tx(vec![posting("bot", props(1, "lvl=2"))]);
+    assert_eq!(s.last("nft.props_set"), json!({"symbol": "KNIGHT", "ids": [1]}));
+    s.ok("bot", props(1, "lvl=3"));
+    s.create("maker", "SHIELD", json!({"mutable_props": true, "editors": ["bot"]}));
+    for body in [add_types(json!([{"name": "A", "image": IMG}])), mint1("alice", 1)] {
+        s.ok("maker", with(body, json!({"symbol": "SHIELD"})));
+    }
+    s.ok_tx(vec![posting("bot", with(props(1, "x"), json!({"symbol": "SHIELD"})))]);
+}
+
+/// Many apps hold people's Posting authority, so it must count for nobody who was not made an editor.
+#[test]
+fn a_posting_key_counts_only_for_editors() {
+    let mut s = with_bot();
+    for who in ["maker", "game", "alice", "mallory", "null"] {
+        s.no_tx(vec![posting(who, props(1, "x"))]);
+    }
+    // One key, one account: no second signer can lend an editor's rights.
+    let signed = |active: &[&str], posting: &[&str]| {
+        let names = |l: &[&str]| l.iter().map(|a| a.to_string()).collect();
+        vec![HiveOperation::CustomJson(CustomJsonOp {
+            id: PROTOCOL_ID.into(),
+            required_auths: names(active),
+            required_posting_auths: names(posting),
+            json: props(1, "x").to_string(),
+        })]
+    };
+    s.no_tx(signed(&["mallory"], &["bot"]));
+    s.no_tx(signed(&["bot"], &["bot"]));
+    s.no_tx(signed(&[], &["bot", "mallory"]));
+    s.no_tx(signed(&[], &["mallory", "bot"]));
+    s.no_tx(signed(&[], &[]));
+    s.ok_tx(signed(&[], &["bot"]));
+}
+
+#[test]
+fn an_editor_can_do_nothing_but_change_stats() {
+    let mut s = with_bot();
+    let (bot, exp) = (s.mint("bot", 1, 1)[0], s.next + 500);
+    let meta = json!({"op": "nft.set_meta", "symbol": "KNIGHT", "metadata": {"name": "New"}});
+    s.skip(SET_META_COOLDOWN_BLOCKS);
+    for body in [mint1("bot", 1), add_types(json!([{"name": "A", "image": IMG}])), set_pack(1, 1, json!([[2, 1]])), close(),
+        minters(json!(["bot"])), editors(json!(["bot", "bot2"])), issuer("bot"), meta, transfer(&[1], "bot"), burn(&[1]),
+        list(&[1], 1_000, exp)] {
+        s.no("bot", body.clone());
+        s.no_tx(vec![posting("bot", body)]);
+    }
+    // Its own NFTs still need its Active key.
+    for body in [transfer(&[bot], "bob"), burn(&[bot]), list(&[bot], 1_000, exp)] {
+        s.no_tx(vec![posting("bot", body)]);
+    }
+    // Being a minter as well does not let the Posting key mint.
+    s.ok("maker", minters(json!(["bot"])));
+    s.no_tx(vec![posting("bot", mint1("bot", 1))]);
+    s.ok_tx(vec![posting("bot", props(1, "x"))]);
+}
+
+#[test]
+fn an_editor_loses_access_when_replaced_or_when_the_issuer_changes() {
+    let mut s = with_bot();
+    let edit = |who: &str| vec![posting(who, props(1, "x"))];
+    s.ok("maker", editors(json!(["bot2"])));
+    s.no_tx(edit("bot"));
+    s.ok_tx(edit("bot2"));
+    s.ok("maker", editors(json!([])));
+    s.no_tx(edit("bot2"));
+    for bad in [json!(["a11", "a12", "a13", "a14", "a15", "a16", "a17", "a18", "a19", "a20", "a21"]), json!(["null"]), json!(["bot", "bot"])] {
+        s.no("maker", editors(bad));
+    }
+    // Replacing one list leaves the other alone.
+    s.ok("maker", editors(json!(["bot"])));
+    s.ok("maker", minters(json!([])));
+    s.ok_tx(edit("bot"));
+    s.ok("maker", minters(json!(["game"])));
+    s.ok("maker", editors(json!([])));
+    s.ok("game", props(1, "y"));
+
+    for heir in ["studio", "null"] {
+        let mut s = with_bot();
+        s.ok("maker", issuer(heir));
+        s.no("bot", props(1, "x"));
+        s.no_tx(edit("bot"));
+        s.no("maker", editors(json!(["bot"])));
+    }
+}
+
+#[test]
+fn an_editor_is_held_to_the_same_limits_as_a_minter() {
+    let mut s = with_bot();
+    let edit = |id: u64, p: &str| vec![posting("bot", props(id, p))];
+    s.no_tx(edit(1, &"x".repeat(513)));
+    s.no_tx(edit(3, "x"));
+    s.list("alice", 1, 10_000);
+    s.ok_tx(edit(1, "listed is fine"));
+    s.lock("bob", 1, 10_000);
+    s.no_tx(edit(1, "x"));
+    s.ok_tx(edit(2, "x"));
+
+    s.create("maker", "FIXED", json!({"mutable_props": false, "editors": ["bot"]}));
+    for body in [add_types(json!([{"name": "A", "image": IMG}])), mint1("alice", 1)] {
+        s.ok("maker", with(body, json!({"symbol": "FIXED"})));
+    }
+    s.no_tx(vec![posting("bot", with(props(1, "x"), json!({"symbol": "FIXED"})))]);
+    // An editor of one collection is nobody in another.
+    s.create("maker", "OTHER", json!({"mutable_props": true}));
+    for body in [add_types(json!([{"name": "A", "image": IMG}])), mint1("alice", 1)] {
+        s.ok("maker", with(body, json!({"symbol": "OTHER"})));
+    }
+    s.no_tx(vec![posting("bot", with(props(1, "x"), json!({"symbol": "OTHER"})))]);
 }
 
 #[test]

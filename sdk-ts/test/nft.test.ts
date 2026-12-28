@@ -33,6 +33,8 @@ test('collection settings', () => {
     '@null minter': make({ minters: ['null'] }),
     'repeated minter': make({ minters: ['game', 'game'] }),
     '11 minters': make({ minters: Array.from({ length: 11 }, (_, i) => `game${i}`) }),
+    '@null editor': make({ editors: ['null'] }),
+    'repeated editor': make({ editors: ['bot', 'bot'] }),
     'reserved symbol': make({ symbol: 'HIVE' }),
   });
 });

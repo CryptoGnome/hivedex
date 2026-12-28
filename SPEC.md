@@ -115,7 +115,7 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 
 ### 5.1 Records & Limits
 
-- **Collection:** `symbol`, `issuer`, `metadata`, `capacity`, `royalty_bps`, `mutable_props`, `minters`, `mint_closed`, `created_block`, `last_meta_block`, and the counters `used`, `last_id`, `last_type`. `symbol`, `capacity`, `royalty_bps` and `mutable_props` never change.
+- **Collection:** `symbol`, `issuer`, `metadata`, `capacity`, `royalty_bps`, `mutable_props`, `minters`, `editors`, `mint_closed`, `created_block`, `last_meta_block`, and the counters `used`, `last_id`, `last_type`. `symbol`, `capacity`, `royalty_bps` and `mutable_props` never change.
 - **Type** (what an item is): `type` (numbered `1, 2, 3...` in the order added), `name`, `image`, `rarity`, `metadata_uri`, `max_supply` (optional edition size), `minted`, `in_pack` (it is in some pack's table), and an optional pack table. Nobody can edit or delete a type.
 - **NFT** (one copy): `id`, `owner`, `type`, `props`, `minted_block`, and at most one each of `listing`, `lock` and `rental`.
 - **Capacity** is how many NFTs may exist **at the same time**, not how many can ever be minted. An NFT uses `1` unit. A pack uses as many units as it has `items`, from mint until it is opened, so opening can never fail for lack of room. Burning frees units. `used <= capacity` always holds.
@@ -127,19 +127,20 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 
 ### 5.2 Operations
 
-Every op needs exactly 1 Active authority. Ids, types and block counts are JSON integers; HIVE amounts are canonical strings (§2). **Every op is all-or-nothing**: one invalid entry rejects the whole op. Lists reject duplicate ids. The `8192`-byte payload limit (§1) also applies, so a list of very long entries may have to be split below its maximum count.
+Every op needs exactly 1 Active authority, except that an editor may sign `nft.set_props` with 1 Posting authority instead. Ids, types and block counts are JSON integers; HIVE amounts are canonical strings (§2). **Every op is all-or-nothing**: one invalid entry rejects the whole op. Lists reject duplicate ids. The `8192`-byte payload limit (§1) also applies, so a list of very long entries may have to be split below its maximum count.
 
 | Op | Sender | Fields and rules |
 | --- | --- | --- |
-| `nft.create_collection` | Reserver | `symbol`, `capacity`, `royalty_bps` (`0..=1_000`), `mutable_props`, `metadata`, optional `minters`. Consumes the sender's active reservation (§3.1). `1 <= capacity <= min(100_000, 10_000 * floor(paid_hive / 50.000 HIVE))`. The symbol must not be a token or a collection. |
+| `nft.create_collection` | Reserver | `symbol`, `capacity`, `royalty_bps` (`0..=1_000`), `mutable_props`, `metadata`, optional `minters` and `editors`. Consumes the sender's active reservation (§3.1). `1 <= capacity <= min(100_000, 10_000 * floor(paid_hive / 50.000 HIVE))`. The symbol must not be a token or a collection. |
 | `nft.add_types` | Issuer | `symbol`, `types`: `1..=20` of `{name, image, rarity?, metadata_uri?, max_supply?}`. At most `min(capacity, 10_000)` types per collection. `max_supply`, if set, is `>= 1`. Rejected once minting is closed. |
 | `nft.set_pack` | Issuer | `symbol`, `type`, `items` (`1..=10`), `table`: `1..=100` of `[type, weight]` (§5.6). |
 | `nft.mint` | Issuer or minter | `symbol`, `items`: `1..=100` of `{to, type, id?, props?}`, processed in order. `to != @null`. Must fit `capacity` and each type's `max_supply`. Rejected for a pack-only type (§5.6) or once minting is closed. |
-| `nft.set_props` | Issuer or minter | `symbol`, `items`: `1..=50` of `{id, props}`. Only if `mutable_props`. Rejected if any NFT has an active lock; allowed while listed or rented. |
+| `nft.set_props` | Issuer, minter or editor | `symbol`, `items`: `1..=50` of `{id, props}`. A Posting authority counts only for an editor. Only if `mutable_props`. Rejected if any NFT has an active lock; allowed while listed or rented. |
 | `nft.set_minters` | Issuer | `symbol`, `minters`: `0..=10` distinct accounts, not `@null`. Replaces the list. |
+| `nft.set_editors` | Issuer | `symbol`, `editors`: `0..=10` distinct accounts, not `@null`. Replaces the list. Editors can use `nft.set_props` and nothing else. |
 | `nft.set_meta` | Issuer | `symbol`, `metadata`. At most once per `100` blocks. |
 | `nft.close_mint` | Issuer | `symbol`. Permanently ends `nft.mint`, `nft.add_types` and `nft.set_pack`. Packs can still be opened. |
-| `nft.transfer_issuer` | Issuer | `symbol`, `new_issuer`. Clears `minters`. `@null` also closes minting and freezes metadata, properties and royalties for good. |
+| `nft.transfer_issuer` | Issuer | `symbol`, `new_issuer`. Clears `minters` and `editors`. `@null` also closes minting and freezes metadata, properties and royalties for good. |
 | `nft.transfer` | Owner | `symbol`, `ids` (`1..=50`), `to` (not the sender, not `@null`), optional `memo`. |
 | `nft.burn` | Owner | `symbol`, `ids` (`1..=50`), optional `memo`. |
 | `nft.list` | Owner | `symbol`, `ids` (`1..=50`), `price_hive` (`0.100..=1_000_000_000.000 HIVE`, for each NFT), `expiry_block` (`60..=864_000` blocks ahead), optional `rent_blocks`. Replaces an existing listing. |
@@ -229,7 +230,7 @@ Events are hashed into `state_root`. Each has `symbol`, plus:
 | `nft.pack_set` | issuer | `type`, `items` |
 | `nft.minted` | sender | `items` (`[to, type, id]`), `recipients` (`[to, count]`) |
 | `nft.props_set` | sender | `ids` |
-| `nft.minters_set`, `nft.meta_updated`, `nft.mint_closed` | issuer | `minters` for the first |
+| `nft.minters_set`, `nft.editors_set`, `nft.meta_updated`, `nft.mint_closed` | issuer | `minters` for the first, `editors` for the second |
 | `nft.issuer_transferred` | issuer | `new_issuer` |
 | `nft.transferred` | owner | `to`, `ids`, `memo` |
 | `nft.burned` | owner | `ids`, `memo` |
@@ -246,6 +247,7 @@ Events are hashed into `state_root`. Each has `symbol`, plus:
 - **Locks can be used to annoy.** Someone can pay the lock fee repeatedly to keep an NFT reserved, as with orders today. A player can also use a second account to lock their own listed NFT and delay a game's `nft.set_props`. Games that can lower an item's value should ignore listed items.
 - **Combining and levelling rely on the game.** The player burns first, then the game's minter account mints or edits. The protocol does not force the second step.
 - **Minters are trusted.** A minter account can mint up to capacity and, with `mutable_props`, change any NFT's `props`. It cannot move, sell or burn anyone's NFTs.
+- **Editors are trusted with stats only.** An editor can change or erase any NFT's `props`, but cannot mint. A game server that only changes stats should use an editor account and its Posting key, so a stolen key cannot mint NFTs or spend funds. Use an account made for this: every app that holds its Posting authority can edit too.
 - **Pack odds are weights, not stock.** An issuer can open its own packs and use up limited types. Clients must show how many copies of each limited type are left.
 - **The witness producing a block can influence packs opened in it.** By changing what its block contains or how it is signed, a witness running modified software can try many block ids and publish the one it prefers. This is hard to prove. Players and issuers cannot do it without that witness. Collections whose packs hold very valuable items should take this into account.
 - **Artwork can disappear.** The chain stores an address, not the file.
@@ -265,7 +267,7 @@ How to give an NFT stats that every node, site and game reads the same way. **It
 - **All or nothing:** if any part breaks these rules, readers treat the whole `props` as plain text and show no stats. The op itself still succeeds, so clients should check before signing.
 - **Fixed traits go in the type's `metadata_uri`**, an IPFS JSON file using the common NFT layout: `{"description": "...", "attributes": [{"trait_type": "class", "value": "Mage"}]}`. These are the same for every copy and never change. If an NFT has a stat with exactly the same name, the NFT's own value is shown instead.
 - **For other apps**, a stat converts to that layout as `{"trait_type": name, "value": value}`, in the order written.
-- **Who can change stats:** the issuer or a minter, only if the collection was created with `mutable_props`. Never the owner, and never while a buyer's lock is active.
+- **Who can change stats:** the issuer, a minter or an editor, only if the collection was created with `mutable_props`. Never the owner, and never while a buyer's lock is active.
 - **To change one stat**, send the whole object again: `nft.set_props` replaces `props`. About a dozen full-size `props` fit in one op.
 - This section is not a consensus rule, so it can be extended without a network upgrade.
 

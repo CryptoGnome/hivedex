@@ -262,6 +262,7 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
                 mutable_props: true,
                 metadata: TokenMetadata { name: "Knights".into(), icon_url: NFT_IMAGE.into(), ..Default::default() },
                 minters: vec![acct("knight.game")],
+                editors: vec![acct("knight.bot")],
             },
         ),
         (
@@ -299,6 +300,7 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
             },
         ),
         ("nft_set_minters", "maker", ProtocolOp::NftSetMinters { symbol: sym("KNIGHT"), minters: vec![acct("knight.game")] }),
+        ("nft_set_editors", "maker", ProtocolOp::NftSetEditors { symbol: sym("KNIGHT"), editors: vec![acct("knight.bot")] }),
         (
             "nft_set_meta",
             "maker",
@@ -330,8 +332,16 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
         let parsed = custom_json(&ops, name);
         assert_eq!(parsed.sender.as_str(), sender, "{name}");
         assert_eq!(parsed.op, expected, "{name}");
+        assert!(!parsed.posting, "{name}");
         checked += 1;
     }
+
+    // --- custom_json signed by an editor's Posting key ----------------------------------------
+    let parsed = custom_json(&ops, "nft_set_props_posting");
+    assert_eq!((parsed.sender.as_str(), parsed.posting), ("knight.bot", true));
+    let items = vec![NftPropsItem { id: 1, props: "a note".into() }];
+    assert_eq!(parsed.op, ProtocolOp::NftSetProps { symbol: sym("KNIGHT"), items });
+    checked += 1;
 
     assert_eq!(checked, ops.len(), "every golden case must be asserted here");
 }

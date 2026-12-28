@@ -271,7 +271,8 @@ pub const NFT_CAPACITY_PER_RESERVE: u64 = 10_000;
 /// Maximum creator royalty on NFT sales and rentals (10%).
 pub const MAX_NFT_ROYALTY_BPS: u16 = 1_000;
 
-pub const MAX_NFT_MINTERS: usize = 10;
+/// Most minters, and most editors, of one collection.
+pub const MAX_NFT_HELPERS: usize = 10;
 pub const MAX_NFT_TYPES: u64 = 10_000;
 
 /// Highest id a mint may choose. Automatic ids may pass it, so no chosen id can block later mints.

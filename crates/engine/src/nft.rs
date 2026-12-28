@@ -98,6 +98,7 @@ struct Target {
     col: NftCollectionRecord,
     is_issuer: bool,
     is_minter: bool,
+    is_editor: bool,
 }
 
 impl Target {
@@ -106,7 +107,8 @@ impl Target {
         // Nobody acts for `@null`: a collection handed to it is frozen.
         let is_issuer = col.issuer == sender && sender != NULL_ACCOUNT;
         let is_minter = is_issuer || col.minters.iter().any(|m| m == sender);
-        Ok(Self { col, is_issuer, is_minter })
+        let is_editor = col.editors.iter().any(|e| e == sender);
+        Ok(Self { col, is_issuer, is_minter, is_editor })
     }
 
     fn issuer_only(self) -> Result<NftCollectionRecord, EngineError> {
@@ -115,6 +117,15 @@ impl Target {
 
     fn minters_only(self) -> Result<NftCollectionRecord, EngineError> {
         if self.is_minter { Ok(self.col) } else { Err(rejected("only the issuer or a minter can do this")) }
+    }
+
+    /// Many apps hold people's Posting authority, so it counts only for accounts made editors on purpose.
+    fn editors_only(self, posting: bool) -> Result<NftCollectionRecord, EngineError> {
+        if self.is_editor || (self.is_minter && !posting) {
+            Ok(self.col)
+        } else {
+            Err(rejected("only the issuer, a minter (Active key) or an editor can do this"))
+        }
     }
 }
 
@@ -154,17 +165,19 @@ fn draw(block_id: &[u8], symbol: &str, pack_id: u64, i: u64, live: &[(u64, u64)]
         .map(|(type_id, _)| *type_id)
 }
 
-/// Execute an op for which [`ProtocolOp::is_nft`] is true.
+/// Execute an op for which [`ProtocolOp::is_nft`] is true. `posting`: signed with the Posting key, which the
+/// parser allows for `nft.set_props` only.
 pub(crate) fn execute(
     w: &WriteTransaction,
     block_num: u64,
     block_id: &str,
     sender: &str,
+    posting: bool,
     op: &ProtocolOp,
 ) -> Result<(NftMutations, Vec<NftEvent>), EngineError> {
     let mut m = NftMutations::default();
     let (symbol, event) = match op {
-        ProtocolOp::NftCreateCollection { symbol, capacity, royalty_bps, mutable_props, metadata, minters } => {
+        ProtocolOp::NftCreateCollection { symbol, capacity, royalty_bps, mutable_props, metadata, minters, editors } => {
             if read_token_w(w, symbol.as_str())?.is_some() || read_collection_w(w, symbol.as_str())?.is_some() {
                 return Err(rejected("symbol already exists"));
             }
@@ -184,6 +197,7 @@ pub(crate) fn execute(
                 royalty_bps: *royalty_bps,
                 mutable_props: *mutable_props,
                 minters: names(minters),
+                editors: names(editors),
                 mint_closed: false,
                 used: 0,
                 last_id: 0,
@@ -264,7 +278,7 @@ pub(crate) fn execute(
         }
 
         ProtocolOp::NftSetProps { symbol, items } => {
-            let col = Target::read(w, symbol, sender)?.minters_only()?;
+            let col = Target::read(w, symbol, sender)?.editors_only(posting)?;
             if !col.mutable_props || col.issuer == NULL_ACCOUNT {
                 return Err(rejected("properties of this collection cannot change"));
             }
@@ -284,6 +298,13 @@ pub(crate) fn execute(
             col.minters = names(minters);
             m.collection = Some(col);
             (symbol, ("nft.minters_set", serde_json::json!({ "minters": minters })))
+        }
+
+        ProtocolOp::NftSetEditors { symbol, editors } => {
+            let mut col = Target::read(w, symbol, sender)?.issuer_only()?;
+            col.editors = names(editors);
+            m.collection = Some(col);
+            (symbol, ("nft.editors_set", serde_json::json!({ "editors": editors })))
         }
 
         ProtocolOp::NftSetMeta { symbol, metadata } => {
@@ -309,6 +330,7 @@ pub(crate) fn execute(
             let mut col = Target::read(w, symbol, sender)?.issuer_only()?;
             col.issuer = new_issuer.as_str().to_string();
             col.minters.clear();
+            col.editors.clear();
             col.mint_closed |= new_issuer.as_str() == NULL_ACCOUNT;
             m.collection = Some(col);
             (symbol, ("nft.issuer_transferred", serde_json::json!({ "new_issuer": new_issuer })))

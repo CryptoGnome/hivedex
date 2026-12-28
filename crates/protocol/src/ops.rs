@@ -277,7 +277,8 @@ pub enum ProtocolOp {
     #[serde(rename = "solver.remove")]
     SolverRemove,
 
-    // NFT ops (active from `NFT_ACTIVATION_BLOCK`; Active authority only; SPEC.md section 5).
+    // NFT ops (active from `NFT_ACTIVATION_BLOCK`; Active authority only, except that an editor may sign
+    // `nft.set_props` with Posting; SPEC.md section 5).
     /// Create a collection, using the sender's active symbol reservation.
     #[serde(rename = "nft.create_collection")]
     NftCreateCollection {
@@ -288,6 +289,8 @@ pub enum ProtocolOp {
         metadata: TokenMetadata,
         #[serde(default)]
         minters: Vec<AccountName>,
+        #[serde(default)]
+        editors: Vec<AccountName>,
     },
     #[serde(rename = "nft.add_types")]
     NftAddTypes { symbol: Symbol, types: Vec<NftTypeDef> },
@@ -298,6 +301,9 @@ pub enum ProtocolOp {
     /// Replace the accounts that may mint and edit properties besides the issuer.
     #[serde(rename = "nft.set_minters")]
     NftSetMinters { symbol: Symbol, minters: Vec<AccountName> },
+    /// Replace the accounts that may edit properties and nothing else, with a Posting or Active key.
+    #[serde(rename = "nft.set_editors")]
+    NftSetEditors { symbol: Symbol, editors: Vec<AccountName> },
     #[serde(rename = "nft.set_meta")]
     NftSetMeta { symbol: Symbol, metadata: TokenMetadata },
     /// Permanently end minting and adding types.
@@ -352,6 +358,8 @@ pub enum ProtocolOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCustomJson {
     pub sender: AccountName,
+    /// Signed with the Posting key instead of the Active key.
+    pub posting: bool,
     pub op: ProtocolOp,
 }
 
@@ -371,6 +379,7 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
     // Directory ops (`node.*` / `solver.*`) and self-credit reward claim ops (`token.claim_launch` /
     // `token.claim_stake_rewards`) accept either 1 Active OR 1 Posting authority so operators never need
     // an Active key on an RPC node and users can claim their own rewards with 1 click.
+    // `nft.set_props` accepts Posting too, but the engine then lets only the collection's editors through.
     // All value-spending / token / order / intent / stake / distribute ops strictly require 1 Active authority.
     let allows_posting = matches!(
         op,
@@ -381,6 +390,7 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
             | ProtocolOp::SolverRemove
             | ProtocolOp::TokenClaimLaunch { .. }
             | ProtocolOp::TokenClaimStakeRewards { .. }
+            | ProtocolOp::NftSetProps { .. }
     );
     let sender = if cj.required_auths.len() == 1 && cj.required_posting_auths.is_empty() {
         AccountName::parse(&cj.required_auths[0])?
@@ -467,7 +477,7 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
         other => other.validate_nft()?,
     }
 
-    Ok(Some(ParsedCustomJson { sender, op }))
+    Ok(Some(ParsedCustomJson { sender, posting: cj.required_auths.is_empty(), op }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

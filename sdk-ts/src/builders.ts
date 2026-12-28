@@ -11,7 +11,7 @@ import {
   HIVEDEX_MAX_META_URL_BYTES,
   HIVEDEX_MAX_NFTS_PER_OP,
   HIVEDEX_MAX_NFT_CAPACITY,
-  HIVEDEX_MAX_NFT_MINTERS,
+  HIVEDEX_MAX_NFT_HELPERS,
   HIVEDEX_MAX_NFT_MINTS_PER_OP,
   HIVEDEX_MAX_NFT_PACKS_PER_OP,
   HIVEDEX_MAX_NFT_PACK_ITEMS,
@@ -194,14 +194,18 @@ function assertValidTokenMetadata(meta: TokenMetadata): void {
   }
 }
 
-function makeCustomJson(sender: string, payload: Record<string, unknown>): HiveCustomJsonTuple {
+function makeCustomJson(
+  sender: string,
+  payload: Record<string, unknown>,
+  authority: 'active' | 'posting' = 'active',
+): HiveCustomJsonTuple {
   const cleanSender = assertValidHiveAccount(sender);
   return [
     'custom_json',
     {
       id: HIVEDEX_PROTOCOL_ID,
-      required_auths: [cleanSender],
-      required_posting_auths: [],
+      required_auths: authority === 'active' ? [cleanSender] : [],
+      required_posting_auths: authority === 'posting' ? [cleanSender] : [],
       json: JSON.stringify(payload),
     },
   ];
@@ -748,10 +752,10 @@ function assertNftIds(ids: readonly number[], max = HIVEDEX_MAX_NFTS_PER_OP): nu
   return assertDistinct(ids, 'ids', max).map((id) => assertInt(id, 'id', 1));
 }
 
-function assertMinters(minters: readonly string[]): string[] {
-  const clean = minters.map(assertValidHiveAccount);
-  if (clean.includes('null')) throw new Error('@null cannot be a minter');
-  return assertDistinct(clean, 'minters', HIVEDEX_MAX_NFT_MINTERS, 0);
+function assertHelpers(accounts: readonly string[], label: 'minters' | 'editors'): string[] {
+  const clean = accounts.map(assertValidHiveAccount);
+  if (clean.includes('null')) throw new Error(`${label} cannot include @null`);
+  return assertDistinct(clean, label, HIVEDEX_MAX_NFT_HELPERS, 0);
 }
 
 function encodeCollectionMetadata(meta: NftCollectionMetadata): TokenMetadata {
@@ -788,9 +792,16 @@ function encodeProps(input: { stats?: NftStats; props?: string }): string | unde
   return input.props === undefined ? undefined : assertNftText(input.props, 'props', HIVEDEX_MAX_NFT_PROPS_BYTES);
 }
 
-function makeNftOp(sender: string, op: string, symbol: string, fields: Record<string, unknown> = {}, memo?: string): HiveCustomJsonTuple {
+function makeNftOp(
+  sender: string,
+  op: string,
+  symbol: string,
+  fields: Record<string, unknown> = {},
+  memo?: string,
+  authority?: 'active' | 'posting',
+): HiveCustomJsonTuple {
   return assertPayloadFits(
-    makeCustomJson(sender, { op, symbol: assertValidSymbol(symbol), ...fields, ...(memo ? { memo } : {}) }),
+    makeCustomJson(sender, { op, symbol: assertValidSymbol(symbol), ...fields, ...(memo ? { memo } : {}) }, authority),
     memo,
   );
 }
@@ -807,6 +818,7 @@ export function buildNftReserveAndCreate(params: {
   mutableProps: boolean;
   metadata: NftCollectionMetadata;
   minters?: readonly string[];
+  editors?: readonly string[];
 }): [HiveTransferTuple, HiveCustomJsonTuple] {
   const capacity = assertInt(params.capacity, 'capacity', 1, HIVEDEX_MAX_NFT_CAPACITY);
   const create = makeNftOp(params.issuer, 'nft.create_collection', params.symbol, {
@@ -814,7 +826,8 @@ export function buildNftReserveAndCreate(params: {
     royalty_bps: assertInt(params.royaltyBps, 'royaltyBps', 0, HIVEDEX_MAX_NFT_ROYALTY_BPS),
     mutable_props: params.mutableProps,
     metadata: encodeCollectionMetadata(params.metadata),
-    minters: assertMinters(params.minters ?? []),
+    minters: assertHelpers(params.minters ?? [], 'minters'),
+    editors: assertHelpers(params.editors ?? [], 'editors'),
   });
   const reserve = makeHiveTransfer(
     params.issuer,
@@ -873,21 +886,30 @@ export function buildNftMint(params: { sender: string; symbol: string; items: re
   return makeNftOp(params.sender, 'nft.mint', params.symbol, { items });
 }
 
-/** Replace the whole `props` of up to 50 NFTs (issuer or minter, if the collection allows it). */
+/**
+ * Replace the whole `props` of up to 50 NFTs, if the collection allows it. The issuer and minters must sign
+ * with Active; editors may use `authority: 'posting'`.
+ */
 export function buildNftSetProps(params: {
   sender: string;
   symbol: string;
   items: readonly ({ id: number } & NftPropsInput)[];
+  authority?: 'posting' | 'active';
 }): HiveCustomJsonTuple {
   assertNftIds(params.items.map((i) => i.id));
   return makeNftOp(params.sender, 'nft.set_props', params.symbol, {
     items: params.items.map((i) => ({ id: i.id, props: encodeProps(i) ?? '' })),
-  });
+  }, undefined, params.authority);
 }
 
 /** Replace the accounts that may mint and edit `props` besides the issuer. */
 export function buildNftSetMinters(params: { issuer: string; symbol: string; minters: readonly string[] }): HiveCustomJsonTuple {
-  return makeNftOp(params.issuer, 'nft.set_minters', params.symbol, { minters: assertMinters(params.minters) });
+  return makeNftOp(params.issuer, 'nft.set_minters', params.symbol, { minters: assertHelpers(params.minters, 'minters') });
+}
+
+/** Replace the accounts that may edit `props` and nothing else. Meant for game servers: a Posting key is enough. */
+export function buildNftSetEditors(params: { issuer: string; symbol: string; editors: readonly string[] }): HiveCustomJsonTuple {
+  return makeNftOp(params.issuer, 'nft.set_editors', params.symbol, { editors: assertHelpers(params.editors, 'editors') });
 }
 
 export function buildNftSetMeta(params: { issuer: string; symbol: string; metadata: NftCollectionMetadata }): HiveCustomJsonTuple {
@@ -899,7 +921,7 @@ export function buildNftCloseMint(params: { issuer: string; symbol: string }): H
   return makeNftOp(params.issuer, 'nft.close_mint', params.symbol);
 }
 
-/** Hand over the issuer role and clear the minters. `null` freezes the collection for good. */
+/** Hand over the issuer role and clear the minters and editors. `null` freezes the collection for good. */
 export function buildNftTransferIssuer(params: { issuer: string; symbol: string; newIssuer: string }): HiveCustomJsonTuple {
   return makeNftOp(params.issuer, 'nft.transfer_issuer', params.symbol, { new_issuer: assertValidHiveAccount(params.newIssuer) });
 }

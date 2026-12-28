@@ -140,13 +140,14 @@ fn validate_metadata(m: &TokenMetadata) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-fn validate_minters(minters: &[AccountName]) -> Result<(), ProtocolError> {
-    let distinct: BTreeSet<_> = minters.iter().collect();
-    if minters.len() > MAX_NFT_MINTERS
-        || distinct.len() != minters.len()
-        || minters.iter().any(|a| a.as_str() == NULL_ACCOUNT)
+/// A collection's list of minters or of editors.
+fn validate_helpers(accounts: &[AccountName]) -> Result<(), ProtocolError> {
+    let distinct: BTreeSet<_> = accounts.iter().collect();
+    if accounts.len() > MAX_NFT_HELPERS
+        || distinct.len() != accounts.len()
+        || accounts.iter().any(|a| a.as_str() == NULL_ACCOUNT)
     {
-        return Err(ProtocolError::InvalidPayload("minters must be at most 10 distinct accounts, not @null"));
+        return Err(ProtocolError::InvalidPayload("minters or editors must be at most 10 distinct accounts, not @null"));
     }
     Ok(())
 }
@@ -179,6 +180,7 @@ impl ProtocolOp {
                 | Self::NftMint { .. }
                 | Self::NftSetProps { .. }
                 | Self::NftSetMinters { .. }
+                | Self::NftSetEditors { .. }
                 | Self::NftSetMeta { .. }
                 | Self::NftCloseMint { .. }
                 | Self::NftTransferIssuer { .. }
@@ -194,12 +196,13 @@ impl ProtocolOp {
     /// Limits of an NFT op that do not depend on state. Does nothing for other ops.
     pub(crate) fn validate_nft(&self) -> Result<(), ProtocolError> {
         match self {
-            Self::NftCreateCollection { capacity, royalty_bps, metadata, minters, .. } => {
+            Self::NftCreateCollection { capacity, royalty_bps, metadata, minters, editors, .. } => {
                 if !(1..=MAX_NFT_CAPACITY).contains(capacity) || *royalty_bps > MAX_NFT_ROYALTY_BPS {
                     return Err(ProtocolError::InvalidPayload("capacity or royalty_bps out of range"));
                 }
                 validate_metadata(metadata)?;
-                validate_minters(minters)
+                validate_helpers(minters)?;
+                validate_helpers(editors)
             }
             Self::NftAddTypes { types, .. } => {
                 validate_len(types.len(), MAX_NFT_TYPES_PER_OP)?;
@@ -230,7 +233,9 @@ impl ProtocolOp {
                 validate_ids(items.iter().map(|i| i.id), MAX_NFTS_PER_OP)?;
                 items.iter().try_for_each(|i| validate_text(&i.props, MAX_NFT_PROPS_BYTES))
             }
-            Self::NftSetMinters { minters, .. } => validate_minters(minters),
+            Self::NftSetMinters { minters: accounts, .. } | Self::NftSetEditors { editors: accounts, .. } => {
+                validate_helpers(accounts)
+            }
             Self::NftSetMeta { metadata, .. } => validate_metadata(metadata),
             Self::NftTransfer { ids, memo, .. } | Self::NftBurn { ids, memo, .. } => {
                 validate_ids(ids.iter().copied(), MAX_NFTS_PER_OP)?;
