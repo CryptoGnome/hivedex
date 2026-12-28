@@ -275,7 +275,7 @@ export interface NftItem {
   attributes: { trait_type: string; value: string | number | boolean }[] | null;
   minted_block: number;
   /** For rent if `rent_blocks` is set, otherwise for sale. */
-  listing: { price_hive: string; expiry_block: number; rent_blocks?: number } | null;
+  listing: { price_hive: string; expiry_block: number; listed_block: number; rent_blocks?: number } | null;
   lock: NftLock | null;
   rental: { renter: string; until_block: number } | null;
 }
@@ -283,4 +283,44 @@ export interface NftItem {
 export interface NftPageInfo {
   /** Pass back as `cursor`; null on the last page. */
   next_cursor: string | null;
+}
+
+export type NftSort =
+  | 'price' | 'price_desc' | 'rarest' | 'recent' | 'newest' | 'id'
+  | `stat:${string}` | `stat_desc:${string}`;
+
+export interface NftSearch {
+  listed?: 'sale' | 'rent';
+  type?: number;
+  /** Any of these. */
+  rarities?: string[];
+  /** Part of the type's name, or an NFT's number. */
+  q?: string;
+  /** Raw HIVE, for NFTs offered as `listed` says (default: for sale). */
+  min_price?: string;
+  max_price?: string;
+  /** All must match: any of the texts in `any` (`'true'` and `'false'` for yes or no), or a number from `min` to `max`. */
+  traits?: { name: string; any?: string[]; min?: number; max?: number }[];
+  sort?: NftSort;
+  limit?: number;
+  cursor?: string;
+}
+
+/** `rank` is the place in the collection, 1 being the rarest; NFTs that are alike share one. */
+export type NftRankedItem = NftItem & { rank: number };
+
+export interface NftTraitValue {
+  value: string;
+  count: number;
+  for_sale: number;
+}
+
+export interface NftTraits {
+  total: number;
+  owners: number;
+  for_sale: number;
+  for_rent: number;
+  rarities: NftTraitValue[];
+  /** Those on the most NFTs first. `min` and `max` are set for numbers. */
+  traits: { name: string; count: number; values: NftTraitValue[]; min?: number; max?: number }[];
 }

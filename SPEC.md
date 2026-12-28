@@ -118,7 +118,7 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 
 - **Collection:** `symbol`, `issuer`, `metadata`, `capacity`, `royalty_bps`, `mutable_props`, `minters`, `editors`, `mint_closed`, `created_block`, `last_meta_block`, and the counters `used`, `last_id`, `last_type`. `symbol`, `royalty_bps` and `mutable_props` never change, and `capacity` can only grow (§5.2).
 - **Type** (what an item is): `type` (numbered `1, 2, 3...` in the order added), `name`, `image`, `rarity`, `metadata_uri`, `max_supply` (optional edition size), `minted`, `in_pack` (it is in some pack's table), and an optional pack table. Nobody can edit or delete a type.
-- **NFT** (one copy): `id`, `owner`, `type`, `props`, `minted_block`, and at most one each of `listing`, `lock` and `rental`.
+- **NFT** (one copy): `id`, `owner`, `type`, `props`, `minted_block`, and at most one each of `listing`, `lock` and `rental`. A listing keeps the block it was made in as `listed_block`, which no rule uses.
 - **Capacity** is how many NFTs may exist **at the same time**, not how many can ever be minted. An NFT uses `1` unit. A pack uses as many units as it has `items`, from mint until it is opened, so opening can never fail for lack of room. Burning frees units. `used <= capacity` always holds.
 - **Edition size** (`max_supply` of a type) is how many copies can **ever** be minted. Burning does not free it.
 - **Ids** are integers, unique within a collection and strictly increasing, so a burned id never returns. A mint may choose an id up to `2^52`; otherwise the id is `last_id + 1`. Automatic ids may pass `2^52`, so no chosen id can block later mints or pack openings.
@@ -285,10 +285,16 @@ Read-only and not part of consensus. Every answer has `ok`; lists also have `nex
 | `GET /v1/nft/collections` | `collections` by symbol, with `floor_hive` (cheapest open sale, or `null`). `limit <= 50` |
 | `GET /v1/nft/collections/{symbol}` | One `collection` |
 | `GET /v1/nft/collections/{symbol}/types` | `types`, with `minted`, `max_supply`, `pack_only` and any `pack` table (the odds). `limit <= 200` |
-| `GET /v1/nft/collections/{symbol}/items` | `items` by id. Filters: `type`, `rarity`, `listed=sale` or `listed=rent` (cheapest first). `limit <= 200` |
+| `GET /v1/nft/collections/{symbol}/items` | `items` by id. Filters: `type`, `rarity`, `listed=sale` or `listed=rent` (cheapest first). `limit <= 200`. Or `ids=1,2,3` (up to 50) for just those |
+| `GET /v1/nft/collections/{symbol}/search` | `items` with their `rank`, and the `total` of matches, for marketplace pages (below). `limit <= 200` |
+| `GET /v1/nft/collections/{symbol}/traits` | What can be filtered: `rarities` and `traits` with counts, and `total`, `owners`, `for_sale`, `for_rent` |
 | `GET /v1/nft/collections/{symbol}/items/{id}` | One `item` |
 | `GET /v1/nft/accounts/{account}` | `items` for `role=owner` (default), `renter` or `buyer` (locks still to be paid). Optional `symbol`. `limit <= 200` |
 
 - An item includes its type's `name`, `image`, `rarity` and `metadata_uri`, its `props`, and `attributes`: its stats (§5.10) as `[{"trait_type", "value"}]`, or `null` if `props` is plain text.
+- **`search` filters**, all optional and combined: `listed`, `type`, `rarities` (JSON list), `q` (part of the type's name, or an NFT's number), `min_price` and `max_price` (raw HIVE), and `traits`, a JSON list such as `[{"name":"class","any":["Mage","Rogue"]},{"name":"level","min":10}]`.
+- **`search` sorting:** `sort` is `price` (default), `price_desc`, `rarest`, `recent` (latest `listing.listed_block`), `newest` (latest minted), `id`, `stat:<name>` or `stat_desc:<name>` (only NFTs with that number).
+- **`rank`** is the place in the collection by the [OpenRarity](https://openrarity.gitbook.io/developers/fundamentals/methodology) method, `1` being the rarest; NFTs that are alike share a place. It counts the type and every text or yes/no stat with up to 200 different values, and changes when stats change or NFTs are minted or burned.
+- `search` and `traits` are for browsing. For collections above 50,000 NFTs their filters and ranks can be up to about a minute old. Read NFTs again with `items?ids=` before paying.
 - `listing`, `lock` and `rental` appear only while they would still count in the next block. A `lock` holds every amount the buyer must send (§5.4); the seller is `owner`.
 - `GET /v1/events?to=<account>` also finds `nft.locked`, `nft.sold` and `nft.rented` events where the account was the seller. `GET /v1/status` reports `nft_activation_block`.

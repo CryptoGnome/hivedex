@@ -256,6 +256,7 @@ pub struct Engine {
     genesis_block: u64,
     history_days: u64,
     history_retention_blocks: Option<u64>,
+    pub(crate) nft_indexes: crate::nft_search::NftIndexes,
 }
 
 impl Engine {
@@ -314,6 +315,7 @@ impl Engine {
             genesis_block: persisted_genesis,
             history_days: config.history_days,
             history_retention_blocks,
+            nft_indexes: Default::default(),
         })
     }
 
@@ -2713,6 +2715,7 @@ fn init_or_verify_tables(db: &Database, cli_genesis: u64) -> Result<u64, EngineE
         let _ = w.open_table(NFTS)?;
         let _ = w.open_table(NFTS_BY_ACCOUNT)?;
         let _ = w.open_table(NFTS_BY_PRICE)?;
+        let _ = w.open_table(NFT_CHANGES)?;
         let _ = w.open_table(PRUNE_QUEUE)?;
         let _ = w.open_table(PRUNE_DUE)?;
         let _ = w.open_table(NODES)?;

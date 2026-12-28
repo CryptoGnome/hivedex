@@ -376,6 +376,7 @@ pub(crate) fn execute(
                 nft.listing = Some(NftListing {
                     price_hive: *price_hive,
                     expiry_block: *expiry_block,
+                    listed_block: block_num,
                     rent_blocks: *rent_blocks,
                 });
                 m.nfts.insert(*id, Some(nft));
@@ -676,6 +677,10 @@ pub(crate) fn apply(w: &WriteTransaction, m: &NftMutations) -> Result<(), Engine
     if m.types.is_empty() && m.nfts.is_empty() {
         return Ok(());
     }
+
+    let mut changes = w.open_table(NFT_CHANGES)?;
+    let count = changes.get(symbol)?.map_or(0, |v| v.value());
+    changes.insert(symbol, count + 1)?;
 
     let mut meta = w.open_table(META)?;
     let stored = read_record_sum(&meta)?;

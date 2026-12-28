@@ -47,7 +47,13 @@ fn a_million_nfts() {
     };
 
     let img = format!("ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy/{}", "a".repeat(60));
-    let props = "x".repeat(MAX_NFT_PROPS_BYTES);
+    // Twelve traits, a level and text up to the limit. The quotes are escaped inside an op and count twice there.
+    let props = |id: u64| {
+        let traits: String = (0..12).map(|t| format!(r#""trait_{t}":"value {}","#, id * (t + 7) % (4 + t))).collect();
+        let stats = format!(r#"{{{traits}"level":{},"note":"#, id % 100);
+        let left = MAX_NFT_PROPS_BYTES - stats.len() - stats.matches('"').count() - 5;
+        format!(r#"{stats}"{}"}}"#, "x".repeat(left))
+    };
     let mut mint_ms = vec![];
     for c in 0..collections {
         let sym = format!("LOAD{c}");
@@ -69,7 +75,7 @@ fn a_million_nfts() {
             next += ids.len() as u64;
             let ops: Vec<_> = ids.chunks(per_op).map(|ids| op(json!({"op": "nft.mint", "symbol": sym,
                 "items": ids.iter().map(|id| json!({"to": format!("player{:010}", id / 100), "type": 1 + id % 10_000,
-                    "props": if bare { "" } else { &props }})).collect::<Vec<_>>()}))).collect();
+                    "props": if bare { String::new() } else { props(*id) }})).collect::<Vec<_>>()}))).collect();
             let n = ops.len() as u64;
             let (t, s) = apply(ops);
             assert_eq!(s.ops_applied, n);
@@ -86,7 +92,7 @@ fn a_million_nfts() {
             }).collect();
             for ids in ids.into_iter().collect::<Vec<_>>().chunks(1_400) {
                 apply(ids.chunks(14).map(|ids| op(json!({"op": "nft.set_props", "symbol": format!("LOAD{c}"),
-                    "items": ids.iter().map(|id| json!({"id": id, "props": props})).collect::<Vec<_>>()}))).collect());
+                    "items": ids.iter().map(|id| json!({"id": id, "props": props(*id)})).collect::<Vec<_>>()}))).collect());
             }
         }
         loop {
@@ -130,6 +136,18 @@ fn a_million_nfts() {
     page("items", &|| e.list_nfts("LOAD0", &NftFilter::default(), (0, 50_000), 200).unwrap().unwrap().items.len());
     page("items, nothing matches", &|| e.list_nfts("LOAD0", &rare, (0, 0), 200).unwrap().unwrap().items.len());
     page("items of one account", &|| e.list_account_nfts("player0000000500", NftRole::Owner, None, None, 200).unwrap().items.len());
+
+    // A marketplace visit. The first search reads the whole collection; the next ones use it from memory.
+    let kb = status_kb("VmRSS:");
+    let traits = vec![NftTraitFilter { name: "trait_3".into(), any: vec!["value 2".into()], min: None, max: None }];
+    let search = |q: NftSearch| e.search_nfts("LOAD0", &q, 0, 50).unwrap().unwrap().items.len();
+    page("search results, first visit", &|| search(NftSearch::default()));
+    println!("memory for searching {} MB", status_kb("VmRSS:").saturating_sub(kb) >> 10);
+    page("search results, rarest", &|| search(NftSearch { sort: NftSort::Rarest, ..Default::default() }));
+    page("search results, one trait by level", &|| search(NftSearch {
+        traits: traits.clone(), sort: NftSort::Stat { name: "level".into(), desc: true }, ..Default::default()
+    }));
+    page("traits", &|| e.nft_traits("LOAD0").unwrap().unwrap().traits.len());
 
     mint_ms.sort();
     plain.sort();

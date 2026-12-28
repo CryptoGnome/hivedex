@@ -4,6 +4,9 @@ import {
   NftCollection,
   NftItem,
   NftPageInfo,
+  NftRankedItem,
+  NftSearch,
+  NftTraits,
   NftType,
   NodeStatus,
   OrderRecord,
@@ -153,6 +156,30 @@ export class HiveDexClient {
     params?: { type?: number; rarity?: string; listed?: 'sale' | 'rent'; limit?: number; cursor?: string },
   ): Promise<NftPageInfo & { items: NftItem[] }> {
     return this.getNft(`collections/${encodeURIComponent(symbol.toUpperCase())}/items`, params);
+  }
+
+  /**
+   * A marketplace page: filters, sorting and rarity ranks. For browsing only: read what is about to be bought again
+   * with `getNftsById` from a trusted node.
+   */
+  async searchNfts(symbol: string, search: NftSearch = {}): Promise<NftPageInfo & { items: NftRankedItem[]; total: number }> {
+    const { rarities, traits, ...rest } = search;
+    return this.getNft(`collections/${encodeURIComponent(symbol.toUpperCase())}/search`, {
+      ...rest,
+      rarities: rarities?.length ? JSON.stringify(rarities) : undefined,
+      traits: traits?.length ? JSON.stringify(traits) : undefined,
+    });
+  }
+
+  /** What a collection can be filtered by, with counts. */
+  async getNftTraits(symbol: string): Promise<NftTraits> {
+    return this.getNft(`collections/${encodeURIComponent(symbol.toUpperCase())}/traits`);
+  }
+
+  /** Up to 50 NFTs by id; those that do not exist are left out. */
+  async getNftsById(symbol: string, ids: number[]): Promise<NftItem[]> {
+    const res = await this.getNft<{ items: NftItem[] }>(`collections/${encodeURIComponent(symbol.toUpperCase())}/items`, { ids: ids.join(',') });
+    return res.items;
   }
 
   async getNftItem(symbol: string, id: number): Promise<NftItem> {

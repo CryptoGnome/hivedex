@@ -1,12 +1,16 @@
 //! `/v1/nft/*`: collections, types, items and accounts (SPEC.md section 5.11).
 
-use hivedex_engine::{NftFilter, NftOffer, NftPage, NftRole};
+use std::collections::BTreeSet;
+
+use hivedex_engine::{NftFilter, NftOffer, NftPage, NftRole, NftSearch, NftSort};
+use hivedex_protocol::MAX_NFTS_PER_OP;
 
 use super::*;
 
 /// Finding a floor price can read many listings, so collection pages are shorter.
 const MAX_COLLECTIONS_PER_PAGE: usize = 50;
 const MAX_NFTS_PER_PAGE: usize = 200;
+const MAX_TRAIT_FILTERS: usize = 20;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -15,6 +19,8 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/v1/nft/collections/{symbol}/types", get(list_types))
         .route("/v1/nft/collections/{symbol}/items", get(list_items))
         .route("/v1/nft/collections/{symbol}/items/{id}", get(get_item))
+        .route("/v1/nft/collections/{symbol}/search", get(search))
+        .route("/v1/nft/collections/{symbol}/traits", get(traits))
         .route("/v1/nft/accounts/{account}", get(list_account))
 }
 
@@ -75,12 +81,24 @@ struct ItemsQuery {
     type_id: Option<u64>,
     rarity: Option<String>,
     listed: Option<NftOffer>,
+    ids: Option<String>,
     limit: Option<usize>,
     cursor: Option<String>,
 }
 
 async fn list_items(State(st): State<AppState>, Path(symbol): Path<String>, Query(q): Query<ItemsQuery>) -> Response {
     let symbol = symbol.to_ascii_uppercase();
+    if let Some(ids) = q.ids {
+        let ids: Option<BTreeSet<u64>> = ids.split(',').map(|id| id.parse().ok().filter(|id| *id > 0)).collect();
+        let Some(ids) = ids.filter(|ids| ids.len() <= MAX_NFTS_PER_OP) else {
+            return bad("INVALID_IDS", "ids must be up to 50 NFT numbers separated by commas");
+        };
+        return match run_engine("nft_items", &st, move |e| e.get_nfts(&symbol, &ids)).await {
+            Ok(Some(items)) => page("items", NftPage::<_, ()> { items, next: None }, |()| String::new()),
+            Ok(None) => api_err(StatusCode::NOT_FOUND, "NOT_FOUND", "collection not found"),
+            Err(resp) => resp,
+        };
+    }
     let limit = q.limit.unwrap_or(100).clamp(1, MAX_NFTS_PER_PAGE);
     // `<id>`, or `<price>:<id>` when sorted by price.
     let by_price = q.listed.is_some();
@@ -96,6 +114,73 @@ async fn list_items(State(st): State<AppState>, Path(symbol): Path<String>, Quer
     match run_engine("nft_items", &st, move |e| e.list_nfts(&symbol, &filter, after, limit)).await {
         Ok(Some(p)) => page("items", p, |(price, id)| if by_price { format!("{price}:{id}") } else { id.to_string() }),
         Ok(None) => api_err(StatusCode::NOT_FOUND, "NOT_FOUND", "collection not found"),
+        Err(resp) => resp,
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    listed: Option<NftOffer>,
+    #[serde(rename = "type")]
+    type_id: Option<u64>,
+    /// JSON list of texts.
+    rarities: Option<String>,
+    q: Option<String>,
+    min_price: Option<u64>,
+    max_price: Option<u64>,
+    /// JSON list of `{name, any?, min?, max?}`.
+    traits: Option<String>,
+    sort: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<usize>,
+}
+
+async fn search(State(st): State<AppState>, Path(symbol): Path<String>, Query(q): Query<SearchQuery>) -> Response {
+    let symbol = symbol.to_ascii_uppercase();
+    let limit = q.limit.unwrap_or(100).clamp(1, MAX_NFTS_PER_PAGE);
+    let Some(sort) = q.sort.as_deref().map_or(Some(NftSort::default()), NftSort::parse) else {
+        return bad("INVALID_SORT", "sort must be price, price_desc, rarest, recent, newest, id, stat:<name> or stat_desc:<name>");
+    };
+    let Ok(rarities) = q.rarities.as_deref().map_or(Ok(vec![]), serde_json::from_str) else {
+        return bad("INVALID_FILTER", "rarities must be a JSON list of texts");
+    };
+    let traits: Vec<_> = match q.traits.as_deref().map_or(Ok(vec![]), serde_json::from_str) {
+        Ok(traits) => traits,
+        Err(_) => return bad("INVALID_FILTER", "traits must be a JSON list of {name, any, min, max}"),
+    };
+    if traits.len() > MAX_TRAIT_FILTERS {
+        return bad("INVALID_FILTER", "at most 20 trait filters");
+    }
+    let query = NftSearch {
+        listed: q.listed, type_id: q.type_id, rarities, text: q.q.filter(|t| !t.trim().is_empty()),
+        min_price: q.min_price, max_price: q.max_price, traits, sort,
+    };
+    // Reading a large collection takes a while; waiting for it must not use up the permits of quick queries.
+    let Ok(_scan) = st.scan_permits.acquire().await else {
+        return api_err(StatusCode::SERVICE_UNAVAILABLE, "BUSY", "scan queue closed");
+    };
+    match run_engine("nft_search", &st, move |e| e.search_nfts(&symbol, &query, q.cursor.unwrap_or(0), limit)).await {
+        Ok(Some(p)) => {
+            let next = p.next.map(|n| n.to_string());
+            Json(json!({ "ok": true, "items": p.items, "total": p.total, "next_cursor": next })).into_response()
+        }
+        Ok(None) => api_err(StatusCode::NOT_FOUND, "NOT_FOUND", "collection not found"),
+        Err(resp) => resp,
+    }
+}
+
+async fn traits(State(st): State<AppState>, Path(symbol): Path<String>) -> Response {
+    let symbol = symbol.to_ascii_uppercase();
+    match cached_scan_value("nft_traits", &st, format!("nft_traits:{symbol}"), "collection not found", move |e| {
+        Ok(e.nft_traits(&symbol)?.map(|t| {
+            let mut body = json!(t);
+            body["ok"] = json!(true);
+            body
+        }))
+    })
+    .await
+    {
+        Ok(v) => Json(&*v).into_response(),
         Err(resp) => resp,
     }
 }

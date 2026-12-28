@@ -586,6 +586,8 @@ pub struct NftListing {
     #[serde(with = "u128_str")]
     pub price_hive: u128,
     pub expiry_block: u64,
+    /// For readers, such as "recently listed". No rule uses it.
+    pub listed_block: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rent_blocks: Option<u64>,
 }

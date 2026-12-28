@@ -4,7 +4,7 @@
 //! reader never has to compare block numbers. Answers carry no block number of their own: readers compare
 //! them between nodes, which are often a block apart.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use hivedex_protocol::{nft_stats, u128_str};
@@ -120,13 +120,17 @@ fn opt_u128<S: serde::Serializer>(v: &Option<u128>, s: S) -> Result<S::Ok, S::Er
 }
 
 /// Types already read for this page.
-struct Types<'a> {
+pub(crate) struct Types<'a> {
     r: &'a ReadTransaction,
     seen: HashMap<(String, u64), NftTypeRecord>,
 }
 
-impl Types<'_> {
-    fn get(&mut self, symbol: &str, type_id: u64) -> Result<&NftTypeRecord, EngineError> {
+impl<'a> Types<'a> {
+    pub(crate) fn new(r: &'a ReadTransaction) -> Self {
+        Self { r, seen: HashMap::new() }
+    }
+
+    pub(crate) fn get(&mut self, symbol: &str, type_id: u64) -> Result<&NftTypeRecord, EngineError> {
         let key = (symbol.to_string(), type_id);
         if !self.seen.contains_key(&key) {
             let ty = decode(self.r.open_table(NFT_TYPES)?.get((symbol, type_id))?)?
@@ -137,7 +141,7 @@ impl Types<'_> {
     }
 }
 
-fn view(symbol: &str, id: u64, nft: NftRecord, ty: &NftTypeRecord, next_block: u64) -> NftView {
+pub(crate) fn view(symbol: &str, id: u64, nft: NftRecord, ty: &NftTypeRecord, next_block: u64) -> NftView {
     NftView {
         symbol: symbol.to_string(),
         id,
@@ -234,9 +238,29 @@ impl Engine {
         let Some(nft) = decode::<NftRecord>(r.open_table(NFTS)?.get((symbol, id))?)? else {
             return Ok(None);
         };
-        let mut types = Types { r: &r, seen: HashMap::new() };
+        let mut types = Types::new(&r);
         let ty = types.get(symbol, nft.type_id)?;
         Ok(Some(view(symbol, id, nft, ty, next_block)))
+    }
+
+    /// These NFTs of a collection, in id order; ids that do not exist are left out. `None` if there is no such
+    /// collection.
+    pub fn get_nfts(&self, symbol: &str, ids: &BTreeSet<u64>) -> Result<Option<Vec<NftView>>, EngineError> {
+        let r = self.begin_read()?;
+        if r.open_table(NFT_COLLECTIONS)?.get(symbol)?.is_none() {
+            return Ok(None);
+        }
+        let next_block = read_synced_block(&r)? + 1;
+        let mut types = Types::new(&r);
+        let nfts = r.open_table(NFTS)?;
+        let mut items = vec![];
+        for id in ids {
+            if let Some(nft) = decode::<NftRecord>(nfts.get((symbol, *id))?)? {
+                let ty = types.get(symbol, nft.type_id)?;
+                items.push(view(symbol, *id, nft, ty, next_block));
+            }
+        }
+        Ok(Some(items))
     }
 
     /// NFTs of a collection in id order, or cheapest first when `filter.listed` is set. `None` if there
@@ -253,7 +277,7 @@ impl Engine {
             return Ok(None);
         }
         let next_block = read_synced_block(&r)? + 1;
-        let mut types = Types { r: &r, seen: HashMap::new() };
+        let mut types = Types::new(&r);
         let mut page = NftPage { items: vec![], next: None };
         // Returns false once the page is full.
         let mut consider = |key: NftCursor, nft: NftRecord, rows: usize| -> Result<bool, EngineError> {
@@ -321,7 +345,7 @@ impl Engine {
     ) -> Result<NftPage<NftView, (String, u64)>, EngineError> {
         let r = self.begin_read()?;
         let next_block = read_synced_block(&r)? + 1;
-        let mut types = Types { r: &r, seen: HashMap::new() };
+        let mut types = Types::new(&r);
         let mut page = NftPage { items: vec![], next: None };
         let (from_symbol, from_id) = after.unwrap_or((symbol.unwrap_or(""), 0));
         let nfts = r.open_table(NFTS)?;
@@ -354,6 +378,6 @@ impl Engine {
     }
 }
 
-fn decode_bytes<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, EngineError> {
+pub(crate) fn decode_bytes<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, EngineError> {
     serde_json::from_slice(raw).map_err(|e| EngineError::Storage(e.to_string()))
 }

@@ -297,6 +297,154 @@ async fn account_pages_cover_every_collection_and_one_at_a_time() {
     assert!(n.ids("/v1/nft/accounts/ali").await.is_empty(), "accounts sharing a prefix must not mix");
 }
 
+const SEARCH: &str = "/v1/nft/collections/KNIGHT/search";
+
+/// Written with the ways a marketplace page could mislead a buyer: common NFTs ranked as rare, equal ones ranked
+/// apart, players' own names making everything unique, a filter that lets others through, prices of rentals or ended
+/// offers in the order, pages that skip or repeat equal prices, and answers from before the last change.
+#[tokio::test]
+async fn search_ranks_filters_and_sorts() {
+    let mut n = node();
+    // 1..=10 are swords without stats; 11 and 12 are packs; 13..=16 are swords with stats.
+    n.op("maker", json!({"op": "nft.mint", "items": [{"to": "bob", "type": 3}, {"to": "bob", "type": 3},
+        {"to": "bob", "type": 1, "props": r#"{"class":"Mage","level":5,"shiny":true}"#},
+        {"to": "bob", "type": 1, "props": r#"{"class":"Mage","level":60}"#},
+        {"to": "carol", "type": 1, "props": r#"{"class":"Rogue","level":7.5}"#},
+        {"to": "carol", "type": 1, "props": "class: Mage"}]}));
+    let v = n.get(&format!("{SEARCH}?sort=rarest")).await;
+    assert_eq!(v["total"], json!(16));
+    let ranks: Vec<_> = v["items"].as_array().unwrap().iter().map(|i| (i["id"].as_u64().unwrap(), i["rank"].as_u64().unwrap())).collect();
+    // Sum of -log2(share) over type, class and shiny, where having none counts too: the only shiny one 7.19, the
+    // only Rogue 4.29, the two packs 3 + 0.30 + 0.09, the other Mage 0.19 + 3 + 0.09, then plain swords alike.
+    assert_eq!(ranks[..5], [(13, 1), (15, 2), (11, 3), (12, 3), (14, 5)]);
+    assert!(ranks[5..].iter().all(|(_, r)| *r == 6), "NFTs that are alike share a rank: {ranks:?}");
+
+    let search = |q: &str| format!("{SEARCH}?limit=2&{q}");
+    let traits = |t: Value| search(&format!("traits={}", t.to_string().replace('"', "%22").replace('{', "%7B").replace('}', "%7D")));
+    assert_eq!(n.all(&traits(json!([{"name": "class", "any": ["Mage"]}]))).await, [13, 14]);
+    assert_eq!(n.all(&traits(json!([{"name": "class", "any": ["Mage", "Rogue"]}, {"name": "level", "min": 6, "max": 59}]))).await, [15]);
+    assert_eq!(n.all(&traits(json!([{"name": "shiny", "any": ["true"]}]))).await, [13]);
+    assert_eq!(n.all(&traits(json!([{"name": "level", "any": ["Mage"]}]))).await, [] as [u64; 0]);
+    assert_eq!(n.all(&search("type=3")).await, [11, 12]);
+    assert_eq!(n.all(&search("q=PAC")).await, [11, 12]);
+    assert_eq!(n.all(&search("rarities=%5B%22Common%22,%22Epic%22%5D&sort=newest")).await[..4], [16, 15, 14, 13]);
+    assert_eq!(n.all(&search("sort=stat_desc:level")).await, [14, 15, 13], "only NFTs that have the stat");
+    assert_eq!(n.all(&search("sort=stat:level")).await, [13, 15, 14]);
+    assert_eq!(n.all(&search("q=14")).await, [14], "a number finds that NFT");
+    assert_eq!(n.all("/v1/nft/collections/AXE/search?limit=2").await, [] as [u64; 0], "collections must not mix");
+}
+
+#[tokio::test]
+async fn one_of_a_kind_comes_before_several_shared_traits() {
+    let mut n = node();
+    let crown = json!({"to": "bob", "type": 1, "props": r#"{"crown":true}"#});
+    let fancy = json!({"to": "bob", "type": 1, "props": r#"{"cape":true,"ring":true,"horn":true}"#});
+    n.op("maker", json!({"op": "nft.mint", "items": [fancy, fancy, crown]}));
+    let v = n.get(&format!("{SEARCH}?sort=rarest&limit=3")).await;
+    assert_eq!(ids(&v), [13, 11, 12]);
+}
+
+#[tokio::test]
+async fn search_sees_the_market_as_it_is_now() {
+    let mut n = node();
+    n.list("alice", &[5, 1, 2], 9_000, 1_000, None);
+    n.list("alice", &[3], 100, 1_000, None);
+    n.list("alice", &[4], 200, 60, None);
+    n.list("alice", &[6], 100, 1_000, Some(28_800));
+    let sale = |q: &str| format!("{SEARCH}?listed=sale&limit=2&{q}");
+    assert_eq!(n.all(&sale("sort=price")).await, [3, 4, 1, 2, 5]);
+    assert_eq!(n.all(&sale("sort=price_desc")).await, [1, 2, 5, 4, 3]);
+    assert_eq!(n.all(&sale("sort=recent")).await, [4, 3, 1, 2, 5]);
+    assert_eq!(n.all(&sale("sort=price&min_price=150&max_price=9000")).await, [4, 1, 2, 5]);
+    assert_eq!(n.get(&sale("max_price=200")).await["total"], json!(2), "the total is for all pages");
+    assert_eq!(n.all(&format!("{SEARCH}?listed=rent&limit=2")).await, [6]);
+    assert_eq!(n.all(&format!("{SEARCH}?limit=3&sort=price")).await[..6], [3, 4, 1, 2, 5, 6], "offers for sale first, then the rest");
+
+    let props = r#"{"level":2}"#;
+    n.op("maker", json!({"op": "nft.set_props", "items": [{"id": 1, "props": props}]}));
+    assert_eq!(n.all(&sale("sort=recent")).await, [4, 3, 1, 2, 5], "a stat change is not a new offer");
+    assert_eq!(n.all(&sale("sort=stat_desc:level")).await, [1], "a change shows at once");
+    n.list("alice", &[5], 8_000, 1_000, None);
+    n.op("alice", json!({"op": "nft.unlist", "ids": [3]}));
+    assert_eq!(n.all(&sale("sort=recent")).await, [5, 4, 1, 2]);
+    n.send(vec![pay("bob", CLAIM_FEE_ACCOUNT, 9, "hivedex:nft_claim:KNIGHT:2:9000")]);
+    let v = n.get(&sale("sort=price_desc")).await;
+    assert_eq!((ids(&v), &v["items"][1]["lock"]["buyer"]), (vec![1, 2], &json!("bob")));
+    for _ in 0..60 {
+        n.send(vec![]);
+    }
+    assert_eq!(n.all(&sale("sort=price")).await, [5, 1, 2], "an ended offer is not for sale");
+    assert_eq!(n.get(&sale("sort=price")).await["total"], json!(3), "nor counted");
+    assert_eq!(n.get("/v1/nft/collections/KNIGHT/traits").await["for_sale"], json!(3));
+    assert_eq!(n.get(&sale("sort=price_desc")).await["items"][1]["lock"], Value::Null);
+}
+
+#[tokio::test]
+async fn traits_summary_counts_what_exists_and_what_is_for_sale() {
+    let mut n = node();
+    let props = [r#"{"class":"Mage","level":5,"shiny":true}"#, r#"{"class":"Mage","level":60}"#, r#"{"class":"Rogue"}"#, "note"];
+    let items: Vec<_> = props.iter().map(|p| json!({"to": "bob", "type": 1, "props": p})).collect();
+    n.op("maker", json!({"op": "nft.mint", "items": items}));
+    n.list("bob", &[11, 13], 5_000, 1_000, None);
+    n.list("bob", &[12], 5_000, 1_000, Some(28_800));
+    let v = n.get("/v1/nft/collections/KNIGHT/traits").await;
+    assert_eq!((&v["total"], &v["owners"], &v["for_sale"], &v["for_rent"]), (&json!(14), &json!(2), &json!(2), &json!(1)));
+    assert_eq!(v["traits"], json!([
+        {"name": "class", "count": 3, "values": [{"value": "Mage", "count": 2, "for_sale": 1}, {"value": "Rogue", "count": 1, "for_sale": 1}]},
+        {"name": "level", "count": 2, "values": [], "min": 5.0, "max": 60.0},
+        {"name": "shiny", "count": 1, "values": [{"value": "true", "count": 1, "for_sale": 1}]},
+    ]));
+    assert_eq!(v["rarities"], json!([{"value": "Common", "count": 14, "for_sale": 2}]));
+}
+
+#[tokio::test]
+async fn names_players_choose_do_not_count_as_rare() {
+    let mut n = node();
+    let named = |i: u64| json!({"to": "alice", "type": 1, "props": format!(r#"{{"nick":"n{i}","side":"{}"}}"#, if i == 7 { "dark" } else { "light" })});
+    for chunk in (0..300).collect::<Vec<u64>>().chunks(50) {
+        n.op("maker", json!({"op": "nft.mint", "items": chunk.iter().map(|i| named(*i)).collect::<Vec<_>>()}));
+    }
+    let v = n.get(&format!("{SEARCH}?sort=rarest&limit=3&type=1")).await;
+    assert_eq!(v["items"][0]["id"], json!(18), "the only dark one");
+    let v = n.get("/v1/nft/collections/KNIGHT/traits").await;
+    let names: Vec<_> = v["traits"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
+    assert_eq!(names, ["side"], "300 different nicknames are not a filter");
+
+    // Shop shelves of equal prices: every page continues where the last one stopped.
+    for from in [211, 11, 111, 161, 61, 261] {
+        n.list("alice", &(from..from + 50).collect::<Vec<_>>(), 5_000, 1_000, None);
+    }
+    for sort in ["price", "price_desc", "rarest"] {
+        let ids = n.all(&format!("{SEARCH}?listed=sale&limit=7&sort={sort}")).await;
+        let expect: Vec<u64> = if sort == "rarest" { [18].into_iter().chain((11..=310).filter(|i| *i != 18)).collect() } else { (11..=310).collect() };
+        assert_eq!(ids, expect, "{sort}");
+    }
+}
+
+/// A buyer reads everything they are about to pay for in one verified request.
+#[tokio::test]
+async fn several_nfts_are_read_and_bought_together() {
+    let mut n = node();
+    n.list("alice", &[1, 2, 3, 4], 10_000, 1_000, None);
+    n.send(vec![pay("carol", CLAIM_FEE_ACCOUNT, 10, "hivedex:nft_claim:KNIGHT:2:10000")]);
+    // One of the three is taken: the other two are still reserved.
+    n.apply([1, 2, 3].map(|id| pay("bob", CLAIM_FEE_ACCOUNT, 10, &format!("hivedex:nft_claim:KNIGHT:{id}:10000"))).to_vec(), 2);
+    let v = n.get(&format!("{ITEMS}?ids=3,1,2,77")).await;
+    let buyers: Vec<_> = v["items"].as_array().unwrap().iter().map(|i| (i["id"].clone(), i["lock"]["buyer"].clone())).collect();
+    assert_eq!(buyers, [(json!(1), json!("bob")), (json!(2), json!("carol")), (json!(3), json!("bob"))]);
+    let payment = [1, 3].iter().flat_map(|id| [
+        pay("bob", "alice", 9_400, &format!("hivedex:nft_fill:KNIGHT:{id}")),
+        pay("bob", "maker", 500, &format!("hivedex:nft_royalty:KNIGHT:{id}")),
+        pay("bob", CLAIM_FEE_ACCOUNT, 100, &format!("hivedex:nft_fee:KNIGHT:{id}")),
+    ]).collect();
+    n.apply(payment, 2);
+    assert_eq!(n.ids("/v1/nft/accounts/bob").await, [1, 3]);
+    let many = (1..=51).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    for ids in [many.as_str(), "1,x", "0", ""] {
+        assert_eq!(n.raw(&format!("{ITEMS}?ids={ids}")).await.0, StatusCode::BAD_REQUEST, "{ids}");
+    }
+}
+
 /// The site compares answers from several nodes as text before it signs (`verified-client.ts`), and honest
 /// nodes are often a block apart.
 #[tokio::test]
@@ -306,7 +454,7 @@ async fn nodes_a_block_apart_give_identical_answers() {
     n.send(vec![pay("bob", CLAIM_FEE_ACCOUNT, 10, "hivedex:nft_claim:KNIGHT:1:10000")]);
     let paths = [
         "/v1/nft/collections", "/v1/nft/collections/KNIGHT", "/v1/nft/collections/KNIGHT/types", ITEMS,
-        "/v1/nft/collections/KNIGHT/items/1", "/v1/nft/accounts/bob?role=buyer",
+        "/v1/nft/collections/KNIGHT/items/1", "/v1/nft/collections/KNIGHT/items?ids=1,2", "/v1/nft/accounts/bob?role=buyer",
     ];
     let mut before = vec![];
     for path in paths {
@@ -321,11 +469,13 @@ async fn nodes_a_block_apart_give_identical_answers() {
 #[tokio::test]
 async fn bad_requests_get_a_clear_answer() {
     let n = node();
-    for path in ["/v1/nft/collections/NOPE", "/v1/nft/collections/NOPE/types", "/v1/nft/collections/NOPE/items", "/v1/nft/collections/KNIGHT/items/999"] {
+    for path in ["/v1/nft/collections/NOPE", "/v1/nft/collections/NOPE/types", "/v1/nft/collections/NOPE/items", "/v1/nft/collections/KNIGHT/items/999",
+        "/v1/nft/collections/NOPE/search", "/v1/nft/collections/NOPE/traits"] {
         let (status, v) = n.raw(path).await;
         assert_eq!((status, &v["error"]["code"]), (StatusCode::NOT_FOUND, &json!("NOT_FOUND")), "{path}");
     }
-    for path in ["items?cursor=x", "items?cursor=1:2", "items?listed=sale&cursor=5", "items?listed=maybe", "types?cursor=-1"] {
+    for path in ["items?cursor=x", "items?cursor=1:2", "items?listed=sale&cursor=5", "items?listed=maybe", "types?cursor=-1",
+        "search?sort=best", "search?sort=stat:", "search?traits=%5B1%5D", "search?rarities=Common", "search?cursor=x", "search?min_price=-1"] {
         assert_eq!(n.raw(&format!("/v1/nft/collections/KNIGHT/{path}")).await.0, StatusCode::BAD_REQUEST, "{path}");
     }
     for path in ["alice?role=thief", "alice?cursor=5", "Not-Valid!"] {
