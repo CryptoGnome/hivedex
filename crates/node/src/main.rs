@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use clap::Parser;
 use hivedex_api::{
-    build_internal_router, build_router, AppState, PublicLimitsConfig, SyncHealth, WsEvent,
+    build_internal_router, build_router, drop_stalled_readers, AppState, PublicLimitsConfig, SyncHealth, WsEvent,
 };
 use hivedex_engine::{Engine, EngineConfig, EngineError};
 use hivedex_hive_rpc::{
@@ -557,6 +557,7 @@ async fn main() -> Result<()> {
     }));
 
     let listener = TcpListener::bind(&cli.bind).await?;
+    drop_stalled_readers(&listener)?;
     info!(
         addr = %cli.bind,
         rate_limit_rps = cli.rate_limit_rps,

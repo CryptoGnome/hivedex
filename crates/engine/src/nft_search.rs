@@ -17,17 +17,22 @@ use crate::nft_query::{decode_bytes, view, NftOffer, NftView, Types};
 use crate::state::*;
 use crate::store::*;
 
-/// A text stat with more different values than this is a name, not a trait.
+/// A text stat with more different values than this, or a longer value, is a name or a note, not a trait.
 const MAX_TRAIT_VALUES: usize = 200;
-/// Traits in the summary, those on most NFTs first.
+const MAX_TRAIT_VALUE_BYTES: usize = 64;
+/// Traits in the summary, those on most NFTs first, and the values they may have together.
 const MAX_TRAITS: usize = 50;
-/// Collections kept in memory, and the NFTs they may hold together.
-const MAX_INDEXES: usize = 16;
-const MAX_INDEXED_NFTS: usize = 1_000_000;
-/// Reading a collection above this size takes a noticeable time, so it is not read again for every change but
-/// kept for ten times as long as reading it took (about a minute for 1,000,000 NFTs).
-const LARGE_COLLECTION: usize = 50_000;
-const LARGE_COLLECTION_KEEP: u32 = 10;
+const MAX_SUMMARY_VALUES: usize = 2_000;
+/// Creators choose what goes in stats, so only this many different names of a collection count, the first by NFT
+/// number, and fewer in a large collection.
+const MAX_STAT_NAMES: usize = 200;
+const MAX_STATS: usize = 16_000_000;
+/// Memory for collections that are ready to search. The latest one is kept whatever its size.
+const MAX_INDEX_BYTES: usize = 100 << 20;
+/// A collection that takes a noticeable time to read is not read again for every change but kept for ten times as
+/// long as reading it took (a minute or two for 1,000,000 NFTs).
+const SLOW_READ: Duration = Duration::from_millis(100);
+const SLOW_READ_KEEP: u32 = 10;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,6 +98,17 @@ pub struct NftSearch {
     pub max_price: Option<u64>,
     pub traits: Vec<NftTraitFilter>,
     pub sort: NftSort,
+}
+
+impl NftSearch {
+    /// Only NFTs with an open offer can match.
+    fn priced(&self) -> bool {
+        self.listed.is_some() || self.min_price.is_some() || self.max_price.is_some()
+    }
+
+    fn in_price_range(&self, price: u128) -> bool {
+        self.min_price.is_none_or(|min| price >= min.into()) && self.max_price.is_none_or(|max| price <= max.into())
+    }
 }
 
 /// An NFT with its place in the collection, 1 being the rarest. NFTs that are alike share a place.
@@ -197,7 +213,10 @@ struct Index {
     version: u64,
     read_at: Instant,
     read_in: Duration,
-    types: HashMap<u64, NftTypeRecord>,
+    /// About how much memory it takes.
+    bytes: usize,
+    /// Name and rarity.
+    types: HashMap<u64, (String, String)>,
     words: HashMap<String, u32>,
     rows: Vec<Row>,
 }
@@ -214,9 +233,9 @@ impl NftIndexes {
     fn get(&self, symbol: &str, version: u64) -> Option<Arc<Index>> {
         let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
         let at = ready.iter().position(|(s, i)| {
+            // A newer one than asked for will do: this visitor started just before the last block.
             s == symbol
-                && (i.version == version
-                    || i.rows.len() > LARGE_COLLECTION && i.read_at.elapsed() < i.read_in * LARGE_COLLECTION_KEEP)
+                && (i.version >= version || i.read_in > SLOW_READ && i.read_at.elapsed() < i.read_in * SLOW_READ_KEEP)
         })?;
         let found = ready.remove(at);
         let index = Arc::clone(&found.1);
@@ -224,14 +243,17 @@ impl NftIndexes {
         Some(index)
     }
 
+    /// Forget the old one before the new one is read, so that both never take memory at once.
+    fn drop_old(&self, symbol: &str) {
+        self.ready.lock().unwrap_or_else(|e| e.into_inner()).retain(|(s, _)| s != symbol);
+    }
+
     fn put(&self, symbol: &str, index: Arc<Index>) {
         let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
-        ready.retain(|(s, _)| s != symbol);
         ready.push((symbol.to_string(), index));
-        while ready.len() > 1
-            && (ready.len() > MAX_INDEXES || ready.iter().map(|(_, i)| i.rows.len()).sum::<usize>() > MAX_INDEXED_NFTS)
-        {
-            ready.remove(0);
+        let mut bytes: usize = ready.iter().map(|(_, i)| i.bytes).sum();
+        while ready.len() > 1 && bytes > MAX_INDEX_BYTES {
+            bytes -= ready.remove(0).1.bytes;
         }
     }
 }
@@ -319,28 +341,61 @@ fn word(words: &mut HashMap<String, u32>, text: String) -> u32 {
     *words.entry(text).or_insert(next)
 }
 
-fn read_index(r: &redb::ReadTransaction, symbol: &str, version: u64) -> Result<Index, EngineError> {
+/// What `read_index` remembers of the names and texts in a collection's stats.
+#[derive(Default)]
+struct Words {
+    ids: HashMap<String, u32>,
+    /// Text values of each stat name that counts, at most one more than a trait may have.
+    values: HashMap<u32, HashSet<u32>>,
+}
+
+impl Words {
+    /// `None` if this stat does not count.
+    fn pack(&mut self, name: String, value: Value, max_names: usize) -> Option<Packed> {
+        let value = match value {
+            Value::Number(n) => Ok(n.as_f64().unwrap_or(0.0)),
+            Value::String(s) if s.len() > MAX_TRAIT_VALUE_BYTES => return None,
+            Value::String(s) => Err(s),
+            other => Err(other.to_string()),
+        };
+        let known = self.ids.get(&name).copied().filter(|id| self.values.contains_key(id));
+        if known.is_none() && self.values.len() >= max_names {
+            return None;
+        }
+        let name = word(&mut self.ids, name);
+        let values = self.values.entry(name).or_default();
+        let value = match value {
+            Ok(n) => Stat::Number(n),
+            Err(text) => {
+                if values.len() > MAX_TRAIT_VALUES && !self.ids.get(&text).is_some_and(|id| values.contains(id)) {
+                    return None;
+                }
+                let id = word(&mut self.ids, text);
+                values.insert(id);
+                Stat::Text(id)
+            }
+        };
+        Some(Packed::new(name, value))
+    }
+}
+
+fn read_index(r: &redb::ReadTransaction, symbol: &str, version: u64, nfts: u64) -> Result<Index, EngineError> {
     let started = Instant::now();
     let mut types = HashMap::new();
     for entry in r.open_table(NFT_TYPES)?.range((symbol, 0)..=(symbol, u64::MAX))? {
         let (k, v) = entry?;
-        types.insert(k.value().1, decode_bytes(v.value())?);
+        let ty: NftTypeRecord = decode_bytes(v.value())?;
+        types.insert(k.value().1, (ty.name, ty.rarity));
     }
-    let (mut words, mut owners, mut rows) = (HashMap::new(), HashMap::new(), vec![]);
+    let max_names = MAX_STAT_NAMES.min(MAX_STATS / nfts.max(1) as usize);
+    let (mut words, mut owners, mut rows) = (Words::default(), HashMap::new(), vec![]);
     for entry in r.open_table(NFTS)?.range((symbol, 0)..=(symbol, u64::MAX))? {
         let (k, v) = entry?;
         let nft: NftRecord = decode_bytes(v.value())?;
         let mut stats: Vec<Packed> = nft_stats(&nft.props)
             .unwrap_or_default()
             .into_iter()
-            .map(|(name, value)| {
-                let value = match value {
-                    Value::Number(n) => Stat::Number(n.as_f64().unwrap_or(0.0)),
-                    Value::String(s) => Stat::Text(word(&mut words, s)),
-                    other => Stat::Text(word(&mut words, other.to_string())),
-                };
-                Packed::new(word(&mut words, name), value)
-            })
+            .filter_map(|(name, value)| words.pack(name, value, max_names))
             .collect();
         stats.sort_unstable_by_key(|s| s.name());
         rows.push(Row {
@@ -361,8 +416,16 @@ fn read_index(r: &redb::ReadTransaction, symbol: &str, version: u64) -> Result<I
             stats: stats.into_boxed_slice(),
         });
     }
+    drop(owners);
     rank(&mut rows);
-    Ok(Index { version, read_at: Instant::now(), read_in: started.elapsed(), types, words, rows })
+    let words = words.ids;
+    let heap = 16; // what every separate piece of memory takes on top of its contents
+    let texts = words.keys().map(String::len).chain(types.values().map(|(name, rarity)| name.len() + rarity.len() + heap));
+    let bytes = rows.iter().map(|row| {
+        size_of::<Row>() + size_of_val(&*row.stats) + heap + row.offer.as_ref().map_or(0, |o| size_of_val(&**o) + heap)
+    });
+    let bytes = texts.map(|len| len + heap + 64).chain(bytes).sum();
+    Ok(Index { version, read_at: Instant::now(), read_in: started.elapsed(), bytes, types, words, rows })
 }
 
 /// A trait filter with its texts looked up. A text no NFT has matches nothing.
@@ -400,11 +463,11 @@ impl Index {
         let types: HashSet<u64> = self
             .types
             .iter()
-            .filter(|(t, ty)| q.type_id.is_none_or(|want| want == **t) && (q.rarities.is_empty() || q.rarities.contains(&ty.rarity)))
+            .filter(|(t, ty)| q.type_id.is_none_or(|want| want == **t) && (q.rarities.is_empty() || q.rarities.contains(&ty.1)))
             .map(|(t, _)| *t)
             .collect();
         let named: HashSet<u64> = match &text {
-            Some(text) => self.types.iter().filter(|(_, ty)| ty.name.to_lowercase().contains(text)).map(|(t, _)| *t).collect(),
+            Some(text) => self.types.iter().filter(|(_, ty)| ty.0.to_lowercase().contains(text)).map(|(t, _)| *t).collect(),
             None => HashSet::new(),
         };
         let traits: Vec<TraitTest> = q.traits.iter().map(|f| TraitTest::new(self, f)).collect();
@@ -412,15 +475,13 @@ impl Index {
             NftSort::Stat { name, .. } => Some(self.words.get(name).copied()),
             _ => None,
         };
-        let priced = q.listed.is_some() || q.min_price.is_some() || q.max_price.is_some();
+        let priced = q.priced();
         self.rows
             .iter()
             .filter(|row| {
                 types.contains(&row.type_id)
                     && (!priced
-                        || row.offer(kind, next_block).is_some_and(|o| {
-                            q.min_price.is_none_or(|min| o.price >= min) && q.max_price.is_none_or(|max| o.price <= max)
-                        }))
+                        || row.offer(kind, next_block).is_some_and(|o| q.in_price_range(o.price.into())))
                     && (text.is_none() || named.contains(&row.type_id) || id == Some(row.id))
                     && stat.is_none_or(|name| name.is_some_and(|name| row.number(name).is_some()))
                     && traits.iter().all(|t| t.passes(row))
@@ -467,8 +528,8 @@ impl Index {
         let mut numbers: HashMap<u32, (u64, f64, f64)> = HashMap::new();
         for row in &self.rows {
             let sale = u64::from(for_sale(row));
-            if let Some(ty) = self.types.get(&row.type_id).filter(|ty| !ty.rarity.is_empty()) {
-                let r = rarities.entry(&ty.rarity).or_default();
+            if let Some(ty) = self.types.get(&row.type_id).filter(|ty| !ty.1.is_empty()) {
+                let r = rarities.entry(&ty.1).or_default();
                 *r = (r.0 + 1, r.1 + sale);
             }
             for stat in row.stats.iter() {
@@ -508,14 +569,24 @@ impl Index {
         let mut traits: Vec<NftTrait> = traits.into_values().collect();
         traits.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
         traits.truncate(MAX_TRAITS);
+        let mut left = MAX_SUMMARY_VALUES;
+        traits.retain(|t| match left.checked_sub(t.values.len()) {
+            Some(rest) => {
+                left = rest;
+                true
+            }
+            None => false,
+        });
+        let mut rarities = sorted(rarities.into_iter().map(|(value, (count, for_sale))| NftTraitValue {
+            value: value.to_string(), count, for_sale,
+        }).collect());
+        rarities.truncate(MAX_TRAIT_VALUES);
         NftTraits {
             total: self.rows.len() as u64,
             owners: self.rows.iter().map(|r| r.owner).collect::<HashSet<_>>().len() as u64,
             for_sale: self.rows.iter().filter(|r| for_sale(r)).count() as u64,
             for_rent: self.rows.iter().filter(|r| r.offer(NftOffer::Rent, next_block).is_some()).count() as u64,
-            rarities: sorted(rarities.into_iter().map(|(value, (count, for_sale))| NftTraitValue {
-                value: value.to_string(), count, for_sale,
-            }).collect()),
+            rarities,
             traits,
         }
     }
@@ -523,9 +594,9 @@ impl Index {
 
 impl Engine {
     fn nft_index(&self, r: &redb::ReadTransaction, symbol: &str) -> Result<Option<Arc<Index>>, EngineError> {
-        if r.open_table(NFT_COLLECTIONS)?.get(symbol)?.is_none() {
+        let Some(collection) = decode::<NftCollectionRecord>(r.open_table(NFT_COLLECTIONS)?.get(symbol)?)? else {
             return Ok(None);
-        }
+        };
         let version = r.open_table(NFT_CHANGES)?.get(symbol)?.map_or(0, |v| v.value());
         if let Some(index) = self.nft_indexes.get(symbol, version) {
             return Ok(Some(index));
@@ -534,7 +605,8 @@ impl Engine {
         if let Some(index) = self.nft_indexes.get(symbol, version) {
             return Ok(Some(index));
         }
-        let index = Arc::new(read_index(r, symbol, version)?);
+        self.nft_indexes.drop_old(symbol);
+        let index = Arc::new(read_index(r, symbol, version, collection.used)?);
         self.nft_indexes.put(symbol, Arc::clone(&index));
         Ok(Some(index))
     }
@@ -552,8 +624,12 @@ impl Engine {
             return Ok(None);
         };
         let next_block = read_synced_block(&r)? + 1;
+        let kind = q.listed.unwrap_or(NftOffer::Sale);
         let mut found = index.search(q, next_block);
         let total = found.len();
+        if offset >= total {
+            return Ok(Some(NftSearchPage { items: vec![], total, next: None }));
+        }
         let end = offset.saturating_add(limit).min(total);
         let compare = index.compare(q, next_block);
         // Only this page and the ones before it need to be in order.
@@ -567,8 +643,8 @@ impl Engine {
         for row in &found[offset.min(end)..end] {
             // A large collection may have changed since it was read: show the NFT as it is now, or not at all.
             let Some(nft) = decode::<NftRecord>(nfts.get((symbol, row.id))?)? else { continue };
-            let offered = nft.open_listing(next_block).map(|l| if l.rent_blocks.is_some() { NftOffer::Rent } else { NftOffer::Sale });
-            if q.listed.is_some() && q.listed != offered {
+            let offer = nft.open_listing(next_block).filter(|l| l.rent_blocks.is_some() == (kind == NftOffer::Rent));
+            if q.priced() && !offer.is_some_and(|l| q.in_price_range(l.price_hive)) {
                 continue;
             }
             let ty = types.get(symbol, nft.type_id)?;

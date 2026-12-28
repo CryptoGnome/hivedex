@@ -2320,7 +2320,7 @@ impl Engine {
                         }
                     },
                     HiveOperation::Transfer(tr) => {
-                        match execute_l1_transfer(&w, block.block_num, tr, &tx.operations) {
+                        match execute_l1_transfer(&w, block.block_num, tr, &tx.operations, op_idx) {
                             Ok(Some((kind, muts, settled_trade))) => {
                                 block_accounts.insert(tr.from.clone());
                                 block_accounts.insert(tr.to.clone());
@@ -5101,6 +5101,15 @@ fn record_unmatched_fill(
         Some(L1MemoAction::NftExpand { symbol }) if block_num >= NFT_ACTIVATION_BLOCK => {
             ("symbol", serde_json::json!(symbol))
         }
+        // Paid in full, but the symbol was taken or reserved first.
+        Some(L1MemoAction::ReserveSymbol { symbol })
+            if block_num >= NFT_ACTIVATION_BLOCK
+                && tr.asset == L1Asset::Hive
+                && tr.amount_raw >= SYMBOL_RESERVE_HIVE_RAW
+                && [TOKEN_CREATE_FEE_ACCOUNT, CLAIM_FEE_ACCOUNT].contains(&tr.to.as_str()) =>
+        {
+            ("symbol", serde_json::json!(symbol))
+        }
         Some(
             L1MemoAction::NftLock { symbol, id, .. }
             | L1MemoAction::NftPay { part: NftPayPart::Seller, symbol, id },
@@ -5152,6 +5161,7 @@ fn execute_l1_transfer(
     block_num: u64,
     tr: &L1TransferOp,
     tx_ops: &[HiveOperation],
+    op_index: usize,
 ) -> Result<Option<(String, OpMutations, Option<SettledTrade>)>, EngineError> {
     // HiveDEX settles strictly in native L1 HIVE.
     if tr.asset != L1Asset::Hive {
@@ -5227,6 +5237,11 @@ fn execute_l1_transfer(
             }
             if tr.from == order.seller {
                 return Err(EngineError::Rejected("seller cannot claim own order".into()));
+            }
+            // A few Hive names, such as `a--b`, are refused as the sender of every op: the buyer could never
+            // move the tokens. Refuse the lock, before the price is paid.
+            if block_num >= NFT_ACTIVATION_BLOCK && AccountName::parse(&tr.from).is_err() {
+                return Err(EngineError::Rejected("this account name cannot use tokens".into()));
             }
             let min_req = required_claim_burn_for_block(hive_amount, block_num)?;
             if tr.amount_raw < min_req {
@@ -5638,7 +5653,7 @@ fn execute_l1_transfer(
         }
 
         L1MemoAction::NftPay { part: NftPayPart::Seller, symbol, id } => {
-            let (changes, (kind, details), sale_price) = nft::execute_fill(w, block_num, tr, tx_ops, &symbol, id)?;
+            let (changes, (kind, details), sale_price) = nft::execute_fill(w, block_num, tr, tx_ops, op_index, &symbol, id)?;
             m.nft = Some(changes);
             m.events.push((kind.into(), tr.from.clone(), details));
             let trade = sale_price.map(|hive_amount| SettledTrade {

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 
 use crate::constants::{MAX_BATCH_RECIPIENTS, MAX_PAYLOAD_BYTES, PROTOCOL_ID};
 use crate::nft::{NftMintItem, NftPropsItem, NftTypeDef};
@@ -367,6 +368,23 @@ pub struct ParsedCustomJson {
     pub op: ProtocolOp,
 }
 
+/// Whether `json` has a field that `op`, read from it, does not. A misspelled option would otherwise be left
+/// out in silence, for example listing an NFT for sale instead of for rent. Only `nft.*` ops are checked: the
+/// others have always ignored such fields.
+fn has_unknown_field(json: &str, op: &ProtocolOp) -> bool {
+    fn extra(given: &Value, known: &Value) -> bool {
+        match (given, known) {
+            (Value::Object(g), Value::Object(k)) => g.iter().any(|(name, v)| k.get(name).is_none_or(|known| extra(v, known))),
+            (Value::Array(g), Value::Array(k)) => g.iter().zip(k).any(|(g, k)| extra(g, k)),
+            _ => false,
+        }
+    }
+    match (serde_json::from_str(json), serde_json::to_value(op)) {
+        (Ok(given), Ok(known)) => extra(&given, &known),
+        _ => true,
+    }
+}
+
 /// Parse and authenticate a Hive `custom_json` op according to v1 rules.
 /// Returns `Ok(None)` if `custom_json.id != PROTOCOL_ID`.
 pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, ProtocolError> {
@@ -379,6 +397,9 @@ pub fn parse_custom_json(cj: &CustomJsonOp) -> Result<Option<ParsedCustomJson>, 
 
     let mut op: ProtocolOp =
         serde_json::from_str(&cj.json).map_err(|_| ProtocolError::InvalidPayload("invalid json"))?;
+    if op.is_nft() && has_unknown_field(&cj.json, &op) {
+        return Err(ProtocolError::InvalidPayload("unknown field"));
+    }
 
     // Directory ops (`node.*` / `solver.*`) and self-credit reward claim ops (`token.claim_launch` /
     // `token.claim_stake_rewards`) accept either 1 Active OR 1 Posting authority so operators never need

@@ -11,6 +11,7 @@ use super::*;
 const MAX_COLLECTIONS_PER_PAGE: usize = 50;
 const MAX_NFTS_PER_PAGE: usize = 200;
 const MAX_TRAIT_FILTERS: usize = 20;
+const MAX_RARITY_FILTERS: usize = 50;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -141,9 +142,13 @@ async fn search(State(st): State<AppState>, Path(symbol): Path<String>, Query(q)
     let Some(sort) = q.sort.as_deref().map_or(Some(NftSort::default()), NftSort::parse) else {
         return bad("INVALID_SORT", "sort must be price, price_desc, rarest, recent, newest, id, stat:<name> or stat_desc:<name>");
     };
-    let Ok(rarities) = q.rarities.as_deref().map_or(Ok(vec![]), serde_json::from_str) else {
-        return bad("INVALID_FILTER", "rarities must be a JSON list of texts");
+    let rarities: Vec<String> = match q.rarities.as_deref().map_or(Ok(vec![]), serde_json::from_str) {
+        Ok(rarities) => rarities,
+        Err(_) => return bad("INVALID_FILTER", "rarities must be a JSON list of texts"),
     };
+    if rarities.len() > MAX_RARITY_FILTERS {
+        return bad("INVALID_FILTER", "at most 50 rarities");
+    }
     let traits: Vec<_> = match q.traits.as_deref().map_or(Ok(vec![]), serde_json::from_str) {
         Ok(traits) => traits,
         Err(_) => return bad("INVALID_FILTER", "traits must be a JSON list of {name, any, min, max}"),
@@ -156,10 +161,16 @@ async fn search(State(st): State<AppState>, Path(symbol): Path<String>, Query(q)
         min_price: q.min_price, max_price: q.max_price, traits, sort,
     };
     // Reading a large collection takes a while; waiting for it must not use up the permits of quick queries.
-    let Ok(_scan) = st.scan_permits.acquire().await else {
-        return api_err(StatusCode::SERVICE_UNAVAILABLE, "BUSY", "scan queue closed");
+    let scan = match scan_permit(&st.nft_permits).await {
+        Ok(scan) => scan,
+        Err(resp) => return resp,
     };
-    match run_engine("nft_search", &st, move |e| e.search_nfts(&symbol, &query, q.cursor.unwrap_or(0), limit)).await {
+    match run_engine("nft_search", &st, move |e| {
+        let _scan = scan;
+        e.search_nfts(&symbol, &query, q.cursor.unwrap_or(0), limit)
+    })
+    .await
+    {
         Ok(Some(p)) => {
             let next = p.next.map(|n| n.to_string());
             Json(json!({ "ok": true, "items": p.items, "total": p.total, "next_cursor": next })).into_response()
@@ -171,7 +182,7 @@ async fn search(State(st): State<AppState>, Path(symbol): Path<String>, Query(q)
 
 async fn traits(State(st): State<AppState>, Path(symbol): Path<String>) -> Response {
     let symbol = symbol.to_ascii_uppercase();
-    match cached_scan_value("nft_traits", &st, format!("nft_traits:{symbol}"), "collection not found", move |e| {
+    match cached_scan_value("nft_traits", &st, &st.nft_permits, format!("nft_traits:{symbol}"), "collection not found", move |e| {
         Ok(e.nft_traits(&symbol)?.map(|t| {
             let mut body = json!(t);
             body["ok"] = json!(true);

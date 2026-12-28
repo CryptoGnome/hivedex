@@ -486,6 +486,19 @@ fn a_token_and_a_collection_never_share_a_symbol() {
 }
 
 #[test]
+fn a_reservation_that_comes_too_late_is_recorded_for_support() {
+    let mut s = Sim::at(NFT_BLOCK);
+    let done = s.send(vec![
+        pay("mallory", FEES, 50_000, "hivedex:reserve:DRAGON"),
+        pay("maker", FEES, 5_000_000, "hivedex:reserve:DRAGON"),
+        op("maker", collection("DRAGON", json!({"capacity": 1_000_000}))),
+    ]);
+    assert_eq!(done, [true, false, false]);
+    let e = s.last("fill.unmatched");
+    assert_eq!((&e["from"], &e["amount"], &e["symbol"]), (&json!("maker"), &json!("5000000"), &json!("DRAGON")));
+}
+
+#[test]
 fn bad_collection_settings_are_refused() {
     let mut s = Sim::at(NFT_BLOCK);
     s.reserve("maker", "KNIGHT", 50_000);
@@ -515,6 +528,24 @@ fn only_the_issuer_controls_a_collection() {
     s.skip(SET_META_COOLDOWN_BLOCKS);
     s.ok("maker", meta.clone());
     s.no("maker", meta);
+}
+
+/// A misspelled option must not turn an op into another one, such as a rental into a sale.
+#[test]
+fn an_op_with_an_unknown_field_is_refused() {
+    let mut s = Sim::with_nfts(1);
+    let e = s.next + 1_000;
+    s.no("alice", with(list(&[1], 10_000, e), json!({"rentBlocks": 28_800})));
+    s.no("maker", add_types(json!([{"name": "Relic", "image": IMG, "maxSupply": 5}])));
+    s.no("maker", mint(vec![mint1("alice", 1)["items"][0].clone(), json!({"to": "alice", "type": 1, "Props": "{}"})]));
+    s.no("maker", json!({"op": "nft.set_props", "symbol": "KNIGHT", "items": [{"id": 1, "props": "", "level": 2}]}));
+    s.reserve("maker", "OTHER", 50_000);
+    s.no("maker", collection("OTHER", json!({"royaltyBps": 500})));
+    s.no("maker", collection("OTHER", json!({"metadata": {"name": "Other", "iconUrl": IMG}})));
+    s.ok("maker", collection("OTHER", json!({"minters": [], "metadata": {"name": "Other", "icon_url": IMG}})));
+    // Token ops keep the rule they always had, or old blocks would replay differently.
+    s.coin("COIN", json!({}));
+    s.ok("maker", token("transfer", "COIN", 1, json!({"to": "alice", "note": "ignored"})));
 }
 
 #[test]
@@ -1063,6 +1094,19 @@ fn one_fee_never_covers_two_nfts() {
 }
 
 #[test]
+fn one_payment_never_settles_two_sales_of_the_same_nft() {
+    let mut s = Sim::with_nfts(1);
+    s.list("alice", 1, 10_000);
+    let e = s.next + 1_000;
+    let mut ops = vec![claim("bob", 1, 10_000)];
+    ops.extend(full("bob", 1));
+    ops.extend([op("bob", transfer(&[1], "alice")), op("alice", list(&[1], 10_000, e)), claim("bob", 1, 10_000), fill("bob", "alice", 9_400, 1)]);
+    let done = s.send(ops);
+    assert_eq!(done.last(), Some(&false), "{done:?}");
+    assert_eq!(s.e.list_events_filtered(None, None, Some("nft.sold"), None, 50).unwrap().len(), 1);
+}
+
+#[test]
 fn a_payment_that_misses_is_recorded_for_support() {
     let mut s = Sim::with_nfts(1);
     s.no_tx(full("bob", 1));
@@ -1112,6 +1156,25 @@ fn bad_locks_are_refused() {
     s.skip(exp - 30 - s.next);
     s.lock("bob", 2, 10_000);
     s.no_tx(vec![claim("bob", 3, 10_000)]);
+}
+
+/// Hive has a few accounts with two hyphens in a row. Their ops do not count, so they could never use what they buy.
+#[test]
+fn an_account_that_could_not_use_what_it_buys_cannot_reserve_it() {
+    let mut s = Sim::with_nfts(1);
+    s.list("alice", 1, 10_000);
+    s.no_tx(vec![claim("b--b", 1, 10_000)]);
+    s.lock("bob", 1, 10_000);
+
+    // The same for tokens, but only from activation: earlier blocks must replay as they did.
+    for (first_block, allowed) in [(NFT_BLOCK - 10, true), (NFT_BLOCK, false)] {
+        let mut s = Sim::at(first_block);
+        s.coin("COIN", json!({}));
+        let e = s.next + 1_000;
+        s.ok("maker", json!({"op": "order.create", "token": "COIN", "sell_amount": "100", "want_hive": "10000", "min_fill_hive": "100", "expiry_block": e}));
+        let order = s.last("order.created")["order_id"].clone();
+        assert_eq!(s.send(vec![pay("b--b", FEES, 10, &format!("hivedex:claim:{order}:10000"))]), [allowed]);
+    }
 }
 
 #[test]
@@ -1395,6 +1458,20 @@ fn only_the_owner_opens_a_free_pack_once() {
     s.ok("alice", open(&p[1..2]));
     s.no("alice", open(&p[1..2]));
     s.no("alice", transfer(&p[1..2], "bob"));
+}
+
+/// Every kind of pack has its own table of up to 100 types to read, so one op opens one kind only.
+#[test]
+fn packs_opened_together_are_all_of_one_kind() {
+    let mut s = pack_sim(5);
+    s.ok("maker", add_types(json!([{"name": "Other pack", "image": IMG}])));
+    s.ok("maker", set_pack(4, 1, json!([[1, 1]])));
+    let (a, b) = (s.mint("alice", 3, 2), s.mint("alice", 4, 2));
+    let sword = s.mint("alice", 1, 1);
+    s.no("alice", open(&[a[0], b[0]]));
+    s.no("alice", open(&[a[0], sword[0]]));
+    s.ok("alice", open(&a));
+    s.ok("alice", open(&b));
 }
 
 #[test]

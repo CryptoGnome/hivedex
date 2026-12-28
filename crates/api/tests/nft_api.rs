@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use hivedex_api::{build_router, AppState};
+use hivedex_api::{build_router, AppState, PublicLimitsConfig};
 use hivedex_engine::Engine;
 use hivedex_protocol::*;
 use http_body_util::BodyExt;
@@ -418,6 +418,116 @@ async fn names_players_choose_do_not_count_as_rare() {
         let ids = n.all(&format!("{SEARCH}?listed=sale&limit=7&sort={sort}")).await;
         let expect: Vec<u64> = if sort == "rarest" { [18].into_iter().chain((11..=310).filter(|i| *i != 18)).collect() } else { (11..=310).collect() };
         assert_eq!(ids, expect, "{sort}");
+    }
+}
+
+/// A creator can put anything in stats and rarities. Ways that could hurt a node or mislead a buyer: an answer of
+/// megabytes, long texts that make an NFT look rare, thousands of names to remember.
+#[tokio::test]
+async fn countless_stats_and_rarities_give_a_short_answer() {
+    let mut n = node();
+    for from in (0..300).step_by(20) {
+        let types: Vec<_> = (from..from + 20).map(|i| json!({"name": "T", "image": IMG, "rarity": format!("rarity {i:0>25}")})).collect();
+        n.op("maker", json!({"op": "nft.add_types", "types": types}));
+    }
+    let stats = |i: u64| (0..30).map(|k| format!(r#""{}":"v{i}""#, if i < 150 { k } else { 1_000 + i * 30 + k })).collect::<Vec<_>>().join(",");
+    let items: Vec<_> = (0..300).map(|i| json!({"to": "bob", "type": 4 + i, "props": format!("{{{}}}", stats(i))})).collect();
+    for ten in items.chunks(10) {
+        n.op("maker", json!({"op": "nft.mint", "items": ten}));
+    }
+    let long = "x".repeat(65);
+    n.op("maker", json!({"op": "nft.mint", "items": [{"to": "bob", "type": 1, "props": format!(r#"{{"0":"{long}"}}"#)}]}));
+
+    let v = n.get("/v1/nft/collections/KNIGHT/traits").await;
+    assert!(v.to_string().len() < 300_000, "{} bytes", v.to_string().len());
+    assert_eq!(v["total"], json!(311), "the counts are still for everything");
+    assert_eq!(v["rarities"].as_array().unwrap().len(), 200);
+    let traits = v["traits"].as_array().unwrap();
+    let values: usize = traits.iter().map(|t| t["values"].as_array().unwrap().len()).sum();
+    assert!((1_000..=2_000).contains(&values), "{values} values");
+    assert!(!v.to_string().contains(&long), "a long text is not a trait");
+    let (plain, wordy) = (n.get(&format!("{SEARCH}?sort=id&limit=1")).await, n.get(&format!("{SEARCH}?sort=newest&limit=1")).await);
+    assert_eq!((ids(&wordy), &wordy["items"][0]["rank"]), (vec![311], &plain["items"][0]["rank"]), "nor does it make an NFT rare");
+}
+
+#[tokio::test]
+async fn a_search_past_the_end_or_with_endless_filters_costs_nothing() {
+    let n = node();
+    let v = n.get(&format!("{SEARCH}?cursor=99999999")).await;
+    assert_eq!((ids(&v).len(), &v["total"], &v["next_cursor"]), (0, &json!(10), &Value::Null));
+    let list = |n: usize| format!("{SEARCH}?rarities=%5B{}%5D", vec!["%22a%22"; n].join(","));
+    assert_eq!(n.get(&list(50)).await["total"], json!(0));
+    assert_eq!(n.raw(&list(51)).await.0, StatusCode::BAD_REQUEST);
+}
+
+/// Someone could offer many NFTs cheaply for a few minutes only to hide the real floor price.
+#[tokio::test]
+async fn ended_offers_never_hide_the_floor_price() {
+    let mut n = node();
+    for _ in 0..6 {
+        n.op("maker", json!({"op": "nft.mint", "items": vec![json!({"to": "alice", "type": 1}); 100]}));
+    }
+    for from in (11..611).step_by(50) {
+        n.list("alice", &(from..from + 50).collect::<Vec<_>>(), 100, 60, None);
+    }
+    n.list("alice", &[1], 5_000, 1_000, None);
+    for _ in 0..61 {
+        n.send(vec![]);
+    }
+    assert_eq!(n.get("/v1/nft/collections/KNIGHT").await["collection"]["floor_hive"], json!("5000"));
+}
+
+/// Answers nobody reads stay in the node's memory: one visitor could ask for thousands, or be locked out for good
+/// after a bad connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_nobody_reads_are_limited_and_forgotten_once_the_visitor_is_gone() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut n = node();
+    let props = format!("{{{}}}", (0..50).map(|k| format!(r#""n{k:02}":"""#)).collect::<Vec<_>>().join(","));
+    for _ in 0..20 {
+        n.op("maker", json!({"op": "nft.mint", "items": vec![json!({"to": "alice", "type": 1, "props": props}); 9]}));
+    }
+    let (ws, _) = tokio::sync::broadcast::channel(8);
+    let app = build_router(AppState::new(n.e.clone(), Arc::new(AtomicU64::new(0)), ws).with_public_limits(PublicLimitsConfig {
+        rate_limit_rps: 0, rate_limit_burst: 0, ws_max_per_ip: 0, trust_proxy: false }));
+    // Small network buffers, so that unread answers stay in the node as they do on a real connection.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_send_buffer_size(16 << 10).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(64).unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
+    let ask = async || {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4 << 10).unwrap();
+        let mut c = socket.connect(at).await.unwrap();
+        c.write_all(b"GET /v1/nft/collections/KNIGHT/items?limit=200 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut status = [0; 12];
+        c.read_exact(&mut status).await.unwrap();
+        (String::from_utf8_lossy(&status[9..]).into_owned(), c)
+    };
+    let (status, mut reader) = ask().await;
+    let size = reader.read_to_end(&mut vec![]).await.unwrap();
+    assert!(status == "200" && size > 300_000, "{status}, {size} bytes");
+
+    let (mut held, mut refused) = (vec![], None);
+    for i in 0..40 {
+        match ask().await {
+            (status, c) if status == "200" => held.push(c),
+            (status, _) => {
+                refused = Some((i, status));
+                break;
+            }
+        }
+    }
+    let (i, status) = refused.expect("40 unread answers were all kept");
+    assert!(status == "429" && i * size < 5 << 20, "{status} after {i} answers of {size} bytes");
+    drop(held);
+    let mut waited = 0;
+    while ask().await.0 != "200" {
+        waited += 1;
+        assert!(waited < 100, "still refused after hanging up");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
 

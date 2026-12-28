@@ -71,9 +71,9 @@ pub const NFT_TYPES: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new(
 /// NFTs: `(symbol, id) -> NftRecord JSON`.
 pub const NFTS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("nfts");
 /// Local lookups, not consensus: `(account, role, symbol, id)` for owners, lock buyers and renters, and
-/// `(symbol, is_rent, price, id)` for listings. Expired entries stay until the NFT next changes.
+/// `(symbol, is_rent, price, id) -> expiry block` for listings. Expired entries stay until the NFT next changes.
 pub const NFTS_BY_ACCOUNT: TableDefinition<(&str, &str, &str, u64), ()> = TableDefinition::new("nfts_by_account");
-pub const NFTS_BY_PRICE: TableDefinition<(&str, bool, u64, u64), ()> = TableDefinition::new("nfts_by_price");
+pub const NFTS_BY_PRICE: TableDefinition<(&str, bool, u64, u64), u64> = TableDefinition::new("nfts_by_price");
 /// Local, not consensus: how many times a collection's types or NFTs changed, so searches know what is out of date.
 pub const NFT_CHANGES: TableDefinition<&str, u64> = TableDefinition::new("nft_changes");
 

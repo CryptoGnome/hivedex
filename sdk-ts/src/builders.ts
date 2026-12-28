@@ -827,6 +827,8 @@ function makeNftOp(
 /**
  * Reserve the symbol and create a collection in one Hive transaction (Active key). Costs 50.000 HIVE for
  * every 10,000 NFTs of `capacity`. `royaltyBps` and `mutableProps` can never change; room can be added later.
+ * The payment is lost if somebody reserves the symbol a moment earlier, so create with at most 10,000 and add the
+ * rest with `buildNftExpand` once a trusted node shows the collection.
  */
 export function buildNftReserveAndCreate(params: {
   issuer: string;
@@ -993,7 +995,7 @@ export function buildNftUnlist(params: { seller: string; symbol: string; ids: re
   return makeNftOp(params.seller, 'nft.unlist', params.symbol, { ids: assertNftIds(params.ids) });
 }
 
-/** Open up to 10 packs. The packs are burned and their contents go to the sender. */
+/** Open up to 10 packs of the same type. The packs are burned and their contents go to the sender. */
 export function buildNftOpen(params: { sender: string; symbol: string; ids: readonly number[] }): HiveCustomJsonTuple {
   return makeNftOp(params.sender, 'nft.open', params.symbol, { ids: assertNftIds(params.ids, HIVEDEX_MAX_NFT_PACKS_PER_OP) });
 }

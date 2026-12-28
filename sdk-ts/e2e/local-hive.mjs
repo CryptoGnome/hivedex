@@ -21,8 +21,13 @@ export class LocalHive {
     return this.balances.get(account).HIVE;
   }
 
-  /** Queue a transaction for the next block, or throw if Hive would refuse it. Returns its id. */
-  broadcast(ops) {
+  /** Hive's clock: when the last block was made. */
+  now() {
+    return Date.parse(`${this.blocks.get(this.head).timestamp}Z`);
+  }
+
+  /** Queue a transaction for the next block, or throw if Hive would refuse it. Returns its id: `id`, or a made-up one. */
+  broadcast(ops, id = hash('tx', this.count++, ops).slice(0, 40)) {
     if (!ops.length) throw new Error('hive: empty transaction');
     const after = structuredClone(this.balances);
     const customJson = this.pending.flatMap((tx) => tx.operations).concat(ops).filter(([kind]) => kind === 'custom_json');
@@ -54,7 +59,6 @@ export class LocalHive {
     }
     if (keys.size > 1) throw new Error('hive: Posting and Active operations cannot share a transaction');
     this.balances = after;
-    const id = hash('tx', this.count++, ops).slice(0, 40);
     this.pending.push({ id, operations: structuredClone(ops) });
     return id;
   }
@@ -79,7 +83,8 @@ export class LocalHive {
 
   answer(method, params) {
     if (method === 'condenser_api.get_dynamic_global_properties') {
-      return { head_block_number: this.head, last_irreversible_block_num: this.head, time: this.blocks.get(this.head).timestamp };
+      const { block_id, timestamp } = this.blocks.get(this.head);
+      return { head_block_number: this.head, head_block_id: block_id, last_irreversible_block_num: this.head, time: timestamp };
     }
     if (method === 'block_api.get_block_range') {
       const from = params.starting_block_num;

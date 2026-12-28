@@ -16,6 +16,10 @@ tower-http.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Already part of the build through tokio.
+socket2 = { version = "0.6", features = ["all"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net", "io-util"] }

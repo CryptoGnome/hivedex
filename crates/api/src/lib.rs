@@ -46,6 +46,14 @@ const MARKETS_CACHE_TTL: Duration = Duration::from_secs(3);
 const SCAN_CACHE_TTL: Duration = Duration::from_secs(3);
 const SCAN_CACHE_MAX_ENTRIES: usize = 64;
 const MAX_CONCURRENT_HEAVY_SCANS: usize = 2;
+/// A scan that cannot start within this time is refused rather than left to pile up.
+const SCAN_WAIT: Duration = Duration::from_secs(2);
+
+/// Answers take memory until the client has read them. Past this for one client, or for all together, new ones
+/// are refused, and [`drop_stalled_readers`] ends the connections of clients that stop reading.
+const MAX_UNREAD_PER_IP: usize = 4 << 20;
+const MAX_UNREAD: usize = 128 << 20;
+const STALLED_READER_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_SCAN_OFFSET: usize = 10_000;
 const LEADERBOARD_WINDOW_QUANTUM_BLOCKS: u64 = 1_200; // 1 hour
 
@@ -103,6 +111,8 @@ pub struct AppState {
     internal: bool,
     engine_permits: Arc<Semaphore>,
     scan_permits: Arc<Semaphore>,
+    /// The same for searches of NFT collections, so that neither can hold up the other.
+    nft_permits: Arc<Semaphore>,
     markets_cache: Arc<tokio::sync::Mutex<Option<MarketsCache>>>,
     scan_cache: Arc<Mutex<ScanCache>>,
 }
@@ -149,6 +159,7 @@ impl AppState {
             internal: false,
             engine_permits: Arc::new(Semaphore::new(MAX_BLOCKING_QUERIES)),
             scan_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_SCANS)),
+            nft_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_SCANS)),
             markets_cache: Arc::new(tokio::sync::Mutex::new(None)),
             scan_cache: Arc::new(Mutex::new(ScanCache::new(0))),
         }
@@ -326,6 +337,8 @@ pub struct PublicLimits {
     cfg: PublicLimitsConfig,
     buckets: Mutex<RateBuckets>,
     ws_by_ip: Mutex<HashMap<IpAddr, usize>>,
+    /// Bytes of answers not sent yet.
+    unread: Mutex<HashMap<IpAddr, usize>>,
 }
 
 impl PublicLimits {
@@ -337,6 +350,7 @@ impl PublicLimits {
                 last_prune: Instant::now(),
             }),
             ws_by_ip: Mutex::new(HashMap::new()),
+            unread: Mutex::new(HashMap::new()),
         }
     }
 
@@ -386,6 +400,54 @@ impl PublicLimits {
             client,
         }))
     }
+}
+
+/// An answer that is counted in `PublicLimits::unread` until the last of it is sent or the connection ends.
+struct Unread {
+    body: axum::body::Bytes,
+    limits: Arc<PublicLimits>,
+    client: IpAddr,
+}
+
+impl Unread {
+    fn new(limits: &Arc<PublicLimits>, client: IpAddr, body: axum::body::Bytes) -> Option<Self> {
+        let mut unread = limits.unread.lock().unwrap_or_else(|e| e.into_inner());
+        let own = unread.get(&client).copied().unwrap_or(0);
+        // One answer of any size is fine; it is the pile that is not.
+        if own > 0 && own + body.len() > MAX_UNREAD_PER_IP || unread.values().sum::<usize>() + body.len() > MAX_UNREAD {
+            return None;
+        }
+        unread.insert(client, own + body.len());
+        Some(Self { body, limits: Arc::clone(limits), client })
+    }
+}
+
+impl AsRef<[u8]> for Unread {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
+}
+
+impl Drop for Unread {
+    fn drop(&mut self) {
+        let mut unread = self.limits.unread.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = unread.get_mut(&self.client) {
+            *n = n.saturating_sub(self.body.len());
+            if *n == 0 {
+                unread.remove(&self.client);
+            }
+        }
+    }
+}
+
+/// End connections accepted by `listener` whose client has stopped reading, also when that client sits behind a
+/// proxy, which then stops reading too.
+pub fn drop_stalled_readers(listener: &tokio::net::TcpListener) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    socket2::SockRef::from(listener).set_tcp_user_timeout(Some(STALLED_READER_TIMEOUT))?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = (listener, STALLED_READER_TIMEOUT);
+    Ok(())
 }
 
 struct WsIpGuard {
@@ -465,7 +527,16 @@ async fn public_guard(State(st): State<AppState>, mut req: Request, next: Next) 
         return resp;
     }
     req.extensions_mut().insert(ClientIp(client));
-    next.run(req).await
+    let (parts, body) = next.run(req).await.into_parts();
+    let body = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(body) if body.is_empty() => return Response::from_parts(parts, body.into()),
+        Ok(body) => body,
+        Err(e) => return internal_err("answer", e),
+    };
+    match Unread::new(limits, client, body) {
+        Some(body) => Response::from_parts(parts, axum::body::Bytes::from_owner(body).into()),
+        None => api_err(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", "too many answers are waiting to be read"),
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -519,6 +590,7 @@ pub fn build_internal_router(state: AppState) -> Router {
         internal: true,
         engine_permits: Arc::new(Semaphore::new(MAX_BLOCKING_QUERIES)),
         scan_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_SCANS)),
+        nft_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_SCANS)),
         scan_cache: Arc::new(Mutex::new(ScanCache::new(0))),
         ..state.without_public_limits()
     })
@@ -717,12 +789,22 @@ where
     }
 }
 
+/// The caller moves the permit into its blocking closure: a visitor who hangs up must not free it while the work
+/// goes on.
+async fn scan_permit(permits: &Arc<Semaphore>) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
+    match tokio::time::timeout(SCAN_WAIT, Arc::clone(permits).acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(api_err(StatusCode::SERVICE_UNAVAILABLE, "BUSY", "too many searches right now; try again")),
+    }
+}
+
 /// Fetch a whole-table scan value through this listener's scan cache without holding the cache
-/// mutex across `.await`. Cache misses acquire a bounded `scan_permits` slot and evict only the
+/// mutex across `.await`. Cache misses acquire one of `permits` and evict only the
 /// oldest entry when at capacity instead of clearing the whole cache.
 async fn cached_scan_value<F>(
     ctx: &'static str,
     st: &AppState,
+    permits: &Arc<Semaphore>,
     key: String,
     not_found: &'static str,
     f: F,
@@ -741,11 +823,7 @@ where
         }
     }
 
-    let _scan_permit = st
-        .scan_permits
-        .acquire()
-        .await
-        .map_err(|_| api_err(StatusCode::SERVICE_UNAVAILABLE, "BUSY", "scan queue closed"))?;
+    let scan = scan_permit(permits).await?;
 
     // Re-check after acquiring the scan permit in case a concurrent caller just populated it.
     {
@@ -758,7 +836,12 @@ where
         }
     }
 
-    match run_engine(ctx, st, f).await? {
+    match run_engine(ctx, st, move |e| {
+        let _scan = scan;
+        f(e)
+    })
+    .await?
+    {
         Some(value) => {
             let arc = Arc::new(value);
             let mut cache = st.scan_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1017,6 +1100,7 @@ async fn list_token_holders(
     let cached = match cached_scan_value(
         "list_token_holders",
         &st,
+        &st.scan_permits,
         key,
         "token not found",
         move |e| {
@@ -1095,7 +1179,7 @@ async fn list_stakers(
     let limit = q.limit.unwrap_or(200).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).min(MAX_SCAN_OFFSET);
     let key = format!("stakers:{sym}");
-    let cached = match cached_scan_value("list_stakers", &st, key, "token not found", move |e| {
+    let cached = match cached_scan_value("list_stakers", &st, &st.scan_permits, key, "token not found", move |e| {
         let stakers = e.list_symbol_stakers(&sym, MAX_SCAN_OFFSET + 500, 0)?;
         Ok(Some(json!({ "stakers": stakers })))
     })
@@ -1465,7 +1549,7 @@ async fn usage_leaderboard(
     };
     let limit = q.limit.unwrap_or(25).clamp(1, 100);
     let key = format!("leaderboard:{window}");
-    let cached = match cached_scan_value("usage_leaderboard", &st, key, "not found", move |e| {
+    let cached = match cached_scan_value("usage_leaderboard", &st, &st.scan_permits, key, "not found", move |e| {
         let (from_block, to_block, rows, truncated) = e.usage_leaderboard(window, 100)?;
         let formatted: Vec<serde_json::Value> = rows
             .into_iter()

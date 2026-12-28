@@ -19,8 +19,8 @@ use crate::store::*;
 
 /// Rows one request may read. A page that hits this is short but still has a `next_cursor`.
 const MAX_ROWS_PER_PAGE: usize = 5_000;
-/// Listings read to find a floor price. More expired ones than this at the low end hide it.
-const MAX_FLOOR_ROWS: usize = 500;
+/// Listings read to find a floor price, about 5 ms. More expired ones than this at the low end hide it.
+const MAX_FLOOR_ROWS: usize = 20_000;
 
 /// `(price, id)`; the price is `0` in id order.
 pub type NftCursor = (u64, u64);
@@ -163,12 +163,10 @@ pub(crate) fn view(symbol: &str, id: u64, nft: NftRecord, ty: &NftTypeRecord, ne
 }
 
 fn floor(r: &ReadTransaction, symbol: &str, next_block: u64) -> Result<Option<u128>, EngineError> {
-    let nfts = r.open_table(NFTS)?;
     for entry in r.open_table(NFTS_BY_PRICE)?.range((symbol, false, 0, 0)..=(symbol, false, u64::MAX, u64::MAX))?.take(MAX_FLOOR_ROWS) {
-        let (_, _, price, id) = entry?.0.value();
-        let nft: Option<NftRecord> = decode(nfts.get((symbol, id))?)?;
-        if nft.is_some_and(|n| n.open_listing(next_block).is_some()) {
-            return Ok(Some(u128::from(price)));
+        let (key, expiry_block) = entry?;
+        if next_block < expiry_block.value() {
+            return Ok(Some(u128::from(key.value().2)));
         }
     }
     Ok(None)

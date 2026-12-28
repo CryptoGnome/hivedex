@@ -3,7 +3,7 @@
 //! An op reads committed state, builds every change in an [`NftMutations`], and returns it only if the
 //! whole op is valid, so a refused op never leaves a partial change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hivedex_protocol::*;
 use redb::{ReadableTable, WriteTransaction};
@@ -426,23 +426,32 @@ pub(crate) fn execute(
         ProtocolOp::NftOpen { symbol, ids } => {
             let mut col = Target::read(w, symbol, sender)?.col;
             let block_id = hex::decode(block_id).map_err(|_| rejected("block id is not hex"))?;
-            let mut events = Vec::with_capacity(ids.len());
+            // Everything that can be refused comes before reading the table, which can hold 100 types.
+            let mut pack_type = None;
             for pack_id in ids {
                 let nft = read_free(w, block_num, symbol.as_str(), *pack_id, sender)?;
-                let pack = read_type(w, symbol.as_str(), nft.type_id)?.pack.ok_or_else(|| rejected("NFT is not a pack"))?;
-                m.nfts.insert(*pack_id, None);
-                for (id, _) in &pack.table {
-                    let ty = m.take_type(w, symbol.as_str(), *id)?;
-                    m.types.insert(*id, ty);
+                if *pack_type.get_or_insert(nft.type_id) != nft.type_id {
+                    return Err(rejected("packs opened together must be of the same type"));
                 }
+                m.nfts.insert(*pack_id, None);
+            }
+            let pack_type = pack_type.ok_or_else(|| rejected("no pack to open"))?;
+            let pack = read_type(w, symbol.as_str(), pack_type)?.pack.ok_or_else(|| rejected("NFT is not a pack"))?;
+            for (id, _) in &pack.table {
+                m.types.insert(*id, read_type(w, symbol.as_str(), *id)?);
+            }
+            let mut drawn = BTreeSet::new();
+            let mut events = Vec::with_capacity(ids.len());
+            for pack_id in ids {
                 let mut items = Vec::new();
                 for i in 0..pack.items {
                     let live: Vec<_> =
                         pack.table.iter().copied().filter(|(id, _)| m.types.get(id).is_some_and(|t| !t.sold_out())).collect();
                     let type_id = draw(&block_id, symbol.as_str(), *pack_id, i, &live).ok_or_else(|| rejected("pack is empty"))?;
-                    let mut ty = m.take_type(w, symbol.as_str(), type_id)?;
-                    ty.minted += 1;
-                    m.types.insert(type_id, ty);
+                    if let Some(ty) = m.types.get_mut(&type_id) {
+                        ty.minted += 1;
+                    }
+                    drawn.insert(type_id);
                     // `used` stays the same: the pack held one unit for each of its items.
                     col.last_id = col.last_id.checked_add(1).ok_or(ProtocolError::Overflow)?;
                     m.nfts.insert(col.last_id, Some(NftRecord {
@@ -457,13 +466,13 @@ pub(crate) fn execute(
                     items.push((type_id, col.last_id));
                 }
                 events.push(("nft.pack_opened", serde_json::json!({
-                    "symbol": symbol, "pack_id": pack_id, "pack_type": nft.type_id, "items": items,
+                    "symbol": symbol, "pack_id": pack_id, "pack_type": pack_type, "items": items,
                 })));
             }
             m.symbol = symbol.as_str().to_string();
             m.collection = Some(col);
             // Types a pack could have given but did not are unchanged.
-            m.types.retain(|id, ty| read_type(w, symbol.as_str(), *id).map_or(true, |old| old != *ty));
+            m.types.retain(|id, _| drawn.contains(id));
             return Ok((m, events));
         }
 
@@ -524,7 +533,8 @@ pub(crate) fn execute_lock(
     if nft.active_lock(block_num).is_some() {
         return Err(rejected("another buyer is paying for this NFT"));
     }
-    if tr.from == nft.owner || tr.from == CLAIM_FEE_ACCOUNT {
+    // An account name that no op accepts could never move what it bought.
+    if tr.from == nft.owner || tr.from == CLAIM_FEE_ACCOUNT || AccountName::parse(&tr.from).is_err() {
         return Err(rejected("this account cannot buy or rent this NFT"));
     }
     if tr.amount_raw < required_claim_burn_for_block(price, block_num)? {
@@ -561,12 +571,14 @@ pub(crate) fn execute_lock(
 }
 
 /// The seller's part of a payment: deliver the NFT if `tx_ops`, the operations of the same Hive
-/// transaction, also hold the fee and any royalty. Also returns the price if this was a sale.
+/// transaction, also hold the fee and any royalty. This transfer is number `op_index` of them. Also returns
+/// the price if this was a sale.
 pub(crate) fn execute_fill(
     w: &WriteTransaction,
     block_num: u64,
     tr: &L1TransferOp,
     tx_ops: &[HiveOperation],
+    op_index: usize,
     symbol: &Symbol,
     id: u64,
 ) -> Result<(NftMutations, NftEvent, Option<u128>), EngineError> {
@@ -578,14 +590,20 @@ pub(crate) fn execute_fill(
     if tr.to != nft.owner || tr.amount_raw < lock.seller_amount {
         return Err(rejected("wrong seller or amount"));
     }
-    let paid = |part: NftPayPart, to: &str, amount: u128| {
+    let payments = |part| {
         let want = L1MemoAction::NftPay { part, symbol: symbol.clone(), id };
-        tx_ops.iter().any(|op| {
-            matches!(op, HiveOperation::Transfer(t)
-                if t.asset == L1Asset::Hive && t.from == tr.from && t.to == to && t.amount_raw >= amount
-                    && parse_l1_memo_canonical(&t.memo).as_ref() == Some(&want))
+        tx_ops.iter().enumerate().filter_map(move |(i, op)| match op {
+            HiveOperation::Transfer(t)
+                if t.asset == L1Asset::Hive && t.from == tr.from
+                    && parse_l1_memo_canonical(&t.memo).as_ref() == Some(&want) => Some((i, t)),
+            _ => None,
         })
     };
+    // One fee and royalty pay for one sale, also if the NFT is listed again within the transaction.
+    if payments(NftPayPart::Seller).any(|(i, _)| i < op_index) {
+        return Err(rejected("a transaction can pay for the same NFT only once"));
+    }
+    let paid = |part, to: &str, amount| payments(part).any(|(_, t)| t.to == to && t.amount_raw >= amount);
     if !paid(NftPayPart::Fee, CLAIM_FEE_ACCOUNT, lock.fee) {
         return Err(rejected("protocol fee missing from the transaction"));
     }
@@ -663,9 +681,10 @@ fn connected_accounts(nft: &NftRecord) -> impl Iterator<Item = (&str, NftRole)> 
 }
 
 /// `(is_rent, price)`. Prices are at most `MAX_NFT_PRICE_RAW`, so they fit in `u64`.
-fn listing_key(nft: &NftRecord) -> Result<Option<(bool, u64)>, EngineError> {
+/// Whether it is a rental, the price and the expiry block.
+fn listing_entry(nft: &NftRecord) -> Result<Option<(bool, u64, u64)>, EngineError> {
     let Some(l) = &nft.listing else { return Ok(None) };
-    Ok(Some((l.rent_blocks.is_some(), u64::try_from(l.price_hive).map_err(|_| ProtocolError::Overflow)?)))
+    Ok(Some((l.rent_blocks.is_some(), u64::try_from(l.price_hive).map_err(|_| ProtocolError::Overflow)?, l.expiry_block)))
 }
 
 /// Write an op's changes, and update the running total and local lookups with them.
@@ -708,7 +727,7 @@ pub(crate) fn apply(w: &WriteTransaction, m: &NftMutations) -> Result<(), Engine
             for (account, role) in connected_accounts(&old) {
                 by_account.remove((account, role.as_str(), symbol, *id))?;
             }
-            if let Some((is_rent, price)) = listing_key(&old)? {
+            if let Some((is_rent, price, _)) = listing_entry(&old)? {
                 by_price.remove((symbol, is_rent, price, *id))?;
             }
         }
@@ -716,8 +735,8 @@ pub(crate) fn apply(w: &WriteTransaction, m: &NftMutations) -> Result<(), Engine
             for (account, role) in connected_accounts(nft) {
                 by_account.insert((account, role.as_str(), symbol, *id), ())?;
             }
-            if let Some((is_rent, price)) = listing_key(nft)? {
-                by_price.insert((symbol, is_rent, price, *id), ())?;
+            if let Some((is_rent, price, expiry_block)) = listing_entry(nft)? {
+                by_price.insert((symbol, is_rent, price, *id), expiry_block)?;
             }
         }
         if let Some(record) = &record {
