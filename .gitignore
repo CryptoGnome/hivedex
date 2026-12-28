@@ -7,3 +7,4 @@
 data/
 sdk-ts/node_modules/
 sdk-ts/dist/
+sdk-ts/e2e/out/

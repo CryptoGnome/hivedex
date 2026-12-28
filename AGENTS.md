@@ -30,6 +30,7 @@ hashes all consensus tables into a `checkpoint_root`. Two nodes that disagree on
 cargo test --workspace                                  # all tests (CI)
 cargo clippy --workspace --all-targets -- -D warnings  # must be clean (CI)
 cd sdk-ts && npm test                                   # TS builders
+cd sdk-ts && node e2e/nft-upgrade.e2e.mjs               # the NFT upgrade on real local nodes; see the top of the file
 HIVEDEX_GENESIS_BLOCK=112549930 cargo run -p hivedex-node -- --data-dir ./data --bind 127.0.0.1:8080
 ```
 
