@@ -18,7 +18,7 @@ import { LocalHive } from './local-hive.mjs';
 
 const { HIVEDEXD, HIVEDEXD_OLD } = process.env;
 if (!HIVEDEXD || !HIVEDEXD_OLD) throw new Error('set HIVEDEXD and HIVEDEXD_OLD to the two node programs');
-const SWITCH_ON = 200_000_000; // NFT_ACTIVATION_BLOCK
+const SWITCH_ON = 113_150_000; // NFT_ACTIVATION_BLOCK
 const FIRST = SWITCH_ON - 60;
 const FEES = 'hive-swap-fees';
 const TOKEN_FEES = 'hive-swap.com';
@@ -144,6 +144,7 @@ try {
   // ---- Before the switch-on block ---------------------------------------------------------------
   node = await startNode('new', HIVEDEXD);
   const old = await startNode('old', HIVEDEXD_OLD);
+  let punctual = await startNode('punctual', HIVEDEXD_OLD);
 
   await step('Before the switch-on block, everything new is ignored and tokens work as today', async () => {
     const [reserve, create] = sdk.buildTokenReserveAndCreate({
@@ -173,6 +174,14 @@ try {
       assert(a && a === z, `block ${b}: new ${a}, released ${z}`);
     }
     return `${SWITCH_ON - FIRST} blocks compared`;
+  });
+
+  await step('An operator who upgrades in time keeps their data and follows along', async () => {
+    await punctual.synced();
+    await punctual.stop();
+    punctual = await startNode('punctual', HIVEDEXD);
+    assert.equal((await punctual.synced()).state_root, (await node.synced()).state_root);
+    assert.doesNotMatch(punctual.output(), /missed activation|mismatch/, 'nothing to replay');
   });
 
   // ---- Tokens -----------------------------------------------------------------------------------
@@ -412,6 +421,12 @@ try {
     assert.deepEqual(await everything(fresh), mine);
     await fresh.stop();
     return `${mine.synced_block - FIRST + 1} blocks, state ${mine.state_root.slice(0, 16)}`;
+  });
+
+  await step('The node that was upgraded in time went through all of it the same', async () => {
+    await punctual.synced();
+    assert.deepEqual(await everything(punctual), mine);
+    await punctual.stop();
   });
 
   await step('An operator who upgrades late is corrected automatically', async () => {

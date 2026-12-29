@@ -43,7 +43,7 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 - **`token.transfer_many`:** (Active from `BATCH_TOKEN_OPS_ACTIVATION_BLOCK`.) Atomically moves `1..=200` compact `[to, amount]` recipient entries (`amount > 0`, `to != sender`, `to != @null`) from `sender` when balance `>= total`. Duplicate recipients are allowed and summed; emits one summary `token.transferred_many` event (`symbol`, `total_amount`, `count`, `recipients`, `memo`).
 - **`token.burn`:** Burns `amount > 0` from `sender` and reduces `supply`.
 - **`token.set_meta`:** Issuer replaces `metadata`, at most once per `100` blocks.
-- **`token.enable_staking`:** (DRAFT, active from `NFT_BLOCK`, §5.) Issuer turns staking on for a token whose `unstake_cooldown_blocks` is `0`, by setting it to `1_200..=806_400`. It works once and cannot be undone, and changes nothing else: an HP launch without `stake_on_claim` keeps paying liquid tokens. Emits `token.staking_enabled` (`symbol`, `unstake_cooldown_blocks`).
+- **`token.enable_staking`:** (Active from `NFT_ACTIVATION_BLOCK`.) Issuer turns staking on for a token whose `unstake_cooldown_blocks` is `0`, by setting it to `1_200..=806_400`. It works once and cannot be undone, and changes nothing else: an HP launch without `stake_on_claim` keeps paying liquid tokens. Emits `token.staking_enabled` (`symbol`, `unstake_cooldown_blocks`).
 - **Staking & delegation** (only when `unstake_cooldown_blocks > 0`, zero protocol inflation):
   - **`token.stake`:** Liquid -> staked, optionally to another account (`to != @null`).
   - **`token.stake_many`:** (Active from `BATCH_TOKEN_OPS_ACTIVATION_BLOCK`.) Atomically stakes `1..=200` compact `[to, amount]` recipient entries (`amount > 0`, `to != @null`) from `sender`'s liquid balance when balance `>= total` and staking is enabled. Duplicate recipients are allowed and summed; updates O(1) staker reward debt and emits one summary `token.staked_many` event (`symbol`, `total_amount`, `count`, `recipients`, `memo`).
@@ -109,10 +109,11 @@ This document describes what `crates/protocol` and `crates/engine` implement. If
 | `112,760,000` | `STATE_PRUNE_ACTIVATION_BLOCK` | Finished orders, claims, intents and unstakes are removed from consensus state `230,400` blocks after they were last written, at most `1,000` per block (§4). |
 | `112,770,000` | `SECURITY_V5_ACTIVATION_BLOCK` | `token.distribute_stakers` and HP launch emission carry forward scaled division remainders (`acc_remainder`) so no reward dust is lost on high-stake/high-vest pools; order fills leaving unclaimable dust (`sell_available > 0`, `sell_claimed == 0`, `floor(rem_hive) == 0`) refund the dust to the seller and close the order; partial claims whose price is lowered by `SECURITY_V4` must still satisfy `order.min_fill_hive`. |
 | `112,810,000` | `STAKED_ORDER_LIMITS_ACTIVATION_BLOCK` | Per-market open sell order limit (`order.create`) scales with the seller's effective `SWAP` stake (`staked + delegated_in`, 8 decimals): `0 -> 25`, `100+ -> 50`, `1,000+ -> 100`, `10,000+ -> 200`, `50,000+ -> 300` (global ceiling remains `2,000`). |
+| `113,150,000` | `NFT_ACTIVATION_BLOCK` | NFT collections: `nft.*` ops and `hivedex:nft_*` memos (§5), with the changes to existing rules in §5.7; `token.enable_staking` turns staking on for an existing token (§3.1). |
 
-## 5. NFT Collections (DRAFT, not active)
+## 5. NFT Collections
 
-> **Status:** proposal for review. Nothing in this section is live, it is only partly implemented, and no activation height is chosen (the code holds a placeholder). Formats and limits may still change. `NFT_BLOCK` below stands for the future `NFT_ACTIVATION_BLOCK`. Before that height every `nft.*` op, `hivedex:nft_*` memo and `token.enable_staking` (§3.1) is ignored exactly as earlier releases ignore it, and nothing here changes any earlier `state_root`.
+Active from block `113,150,000` (`NFT_ACTIVATION_BLOCK`), called `NFT_BLOCK` below. Before that height every `nft.*` op, `hivedex:nft_*` memo and `token.enable_staking` (§3.1) is ignored exactly as earlier releases ignore it, and nothing here changes any earlier `state_root`.
 
 ### 5.1 Records & Limits
 
