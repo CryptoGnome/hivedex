@@ -114,11 +114,21 @@ test('a payment is exactly what the lock says, and only the lock holder can buil
     ['maker', '0.500 HIVE', 'hivedex:nft_royalty:KNIGHT:7'],
   ]);
   assert.equal(pay({}, { seller_amount: '9900', royalty: '0', royalty_to: null }).length, 2, 'no royalty transfer when none is due');
+  const fees = (feeTo: string | undefined, fee: string, buyer = 'bob') =>
+    sdk.buildNftPayment({ buyer, feeTo, item: { ...LOCKED_NFT, lock: { ...LOCKED_NFT.lock, buyer, fee } } } as any)
+      .filter((o: any) => /nft_(fee|partner)/.test(o[1].memo)).map((o: any) => [o[1].to, o[1].amount, o[1].memo.split(':')[1]]);
+  const whole = [['hive-swap-fees', '0.100 HIVE', 'nft_fee']];
+  assert.deepEqual(fees('site', '100'), [['hive-swap-fees', '0.050 HIVE', 'nft_fee'], ['site', '0.050 HIVE', 'nft_partner']]);
+  assert.deepEqual(fees('site', '101'), [['hive-swap-fees', '0.051 HIVE', 'nft_fee'], ['site', '0.050 HIVE', 'nft_partner']], 'an odd unit goes to the protocol');
+  assert.deepEqual(fees('site', '1'), [['hive-swap-fees', '0.001 HIVE', 'nft_fee']], 'too small to split');
+  for (const none of [undefined, '', 'hive-swap-fees']) assert.deepEqual(fees(none, '100'), whole);
+  assert.deepEqual(fees('site', '100', 'site'), whole, 'a buyer cannot take a part of the fee');
   bad({
     'no lock': () => pay({}, null),
     "someone else's lock": () => pay({}, { buyer: 'carol' }),
     'royalty with nobody to pay': () => pay({}, { royalty_to: null }),
     'own NFT': () => pay({ owner: 'bob' }),
+    'bad site account': () => fees('Not An Account', '100'),
   });
 });
 

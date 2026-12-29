@@ -295,9 +295,17 @@ fn royalty(from: &str, to: &str, raw: u128, id: u64) -> HiveOperation {
 fn fee(from: &str, raw: u128, id: u64) -> HiveOperation {
     pay(from, FEES, raw, &format!("hivedex:nft_fee:KNIGHT:{id}"))
 }
+/// The part of the fee that goes to the site where the sale is made.
+fn partner(from: &str, to: &str, raw: u128, id: u64) -> HiveOperation {
+    pay(from, to, raw, &format!("hivedex:nft_partner:KNIGHT:{id}"))
+}
 /// The full, correct payment for a 10.000 HIVE sale by `alice` with 5% to `maker`.
 fn full(buyer: &str, id: u64) -> Vec<HiveOperation> {
     vec![fill(buyer, "alice", 9_400, id), royalty(buyer, "maker", 500, id), fee(buyer, 100, id)]
+}
+/// The same payment made on a site that takes its half of the fee.
+fn on_site(buyer: &str, id: u64) -> Vec<HiveOperation> {
+    vec![fill(buyer, "alice", 9_400, id), royalty(buyer, "maker", 500, id), fee(buyer, 50, id), partner(buyer, "site", 50, id)]
 }
 /// Pay when settlement is expected to fail: the plain Hive transfers still happen, state must not change.
 fn without(mut ops: Vec<HiveOperation>, i: usize) -> Vec<HiveOperation> {
@@ -323,7 +331,7 @@ fn nothing_nft_has_any_effect_before_activation() {
         s.no("maker", body);
     }
     let mut memos = full("bob", 1);
-    memos.extend([claim("bob", 1, 10_000), rent("bob", 1, 10_000, 28_800), room("maker", 50_000)]);
+    memos.extend([claim("bob", 1, 10_000), rent("bob", 1, 10_000, 28_800), room("maker", 50_000), partner("bob", "site", 50, 1)]);
     s.no_tx(memos);
     assert!(s.e.get_tx_results(&format!("tx{}", s.next - 1)).unwrap().unwrap_or_default().is_empty(), "must be ignored, not refused");
     assert!(s.e.list_events_filtered(None, None, Some("fill.unmatched"), None, 5).unwrap().is_empty());
@@ -1076,6 +1084,83 @@ fn nothing_is_delivered_without_the_full_payment_in_one_transaction() {
 }
 
 #[test]
+fn a_site_can_take_half_of_the_fee() {
+    let mut turned = on_site("bob", 1);
+    turned.reverse();
+    let half = (json!("50"), json!("site"));
+    let none = (json!("0"), Value::Null);
+    let mut whole_and_site = full("bob", 1);
+    whole_and_site.push(partner("bob", "site", 50, 1));
+    let mut too_little_for_the_site = full("bob", 1);
+    too_little_for_the_site.push(partner("bob", "site", 49, 1));
+    for (ops, reported) in [
+        (on_site("bob", 1), &half), (turned, &half), (whole_and_site, &half),
+        (full("bob", 1), &none), (too_little_for_the_site, &none),
+    ] {
+        let mut s = Sim::with_nfts(1);
+        s.list("alice", 1, 10_000);
+        s.lock("bob", 1, 10_000);
+        s.send(ops);
+        let e = s.last("nft.sold");
+        assert_eq!((&e["fee"], &e["partner_fee"], &e["partner_fee_to"]), (&json!("100"), &reported.0, &reported.1));
+        s.assert_owner("bob", 1);
+    }
+
+    let mut s = Sim::with_nfts(1);
+    let exp = s.next + 1_000;
+    s.ok("alice", rent_out(&[1], 10_000, exp, DAY));
+    s.ok_tx(vec![rent("bob", 1, 10_000, DAY)]);
+    assert!(s.send(on_site("bob", 1))[0], "a rental splits the same way");
+    assert_eq!(s.last("nft.rented")["partner_fee_to"], json!("site"));
+}
+
+#[test]
+fn a_site_never_gets_more_than_half_and_the_whole_fee_is_always_paid() {
+    let mut s = Sim::with_nfts(2);
+    s.list("alice", 1, 10_000);
+    s.lock("bob", 1, 10_000);
+    let paid = |parts: Vec<HiveOperation>| {
+        let mut ops = vec![fill("bob", "alice", 9_400, 1), royalty("bob", "maker", 500, 1)];
+        ops.extend(parts);
+        ops
+    };
+    for parts in [
+        // The protocol's half is missing, short, or paid to somebody else.
+        vec![partner("bob", "site", 50, 1)], vec![partner("bob", "site", 100, 1)], vec![partner("bob", FEES, 100, 1)],
+        vec![fee("bob", 49, 1), partner("bob", "site", 51, 1)], vec![fee("bob", 1, 1), partner("bob", "site", 99, 1)],
+        vec![pay("bob", "site", 50, "hivedex:nft_fee:KNIGHT:1"), partner("bob", "site", 50, 1)],
+        // The site's half is missing, short, or in two parts.
+        vec![fee("bob", 50, 1)], vec![fee("bob", 50, 1), partner("bob", "site", 49, 1)],
+        vec![fee("bob", 50, 1), partner("bob", "site", 25, 1), partner("bob", "site", 25, 1)],
+        // Two halves to the protocol are not one payment, and buyers cannot keep a half themselves.
+        vec![fee("bob", 50, 1), fee("bob", 50, 1)], vec![fee("bob", 50, 1), partner("bob", "bob", 50, 1)],
+        // Another payer, another NFT, another collection, another currency, a sloppy id.
+        vec![fee("bob", 50, 1), partner("carol", "site", 50, 1)], vec![fee("bob", 50, 1), partner("bob", "site", 50, 2)],
+        vec![fee("bob", 50, 1), pay("bob", "site", 50, "hivedex:nft_partner:OTHER:1")],
+        vec![fee("bob", 50, 1), pay_in(L1Asset::Hbd, "bob", "site", 50, "hivedex:nft_partner:KNIGHT:1")],
+        vec![fee("bob", 50, 1), pay("bob", "site", 50, "hivedex:nft_partner:KNIGHT:01")],
+    ] {
+        s.no_tx(paid(parts));
+    }
+    s.no_tx(vec![partner("bob", "site", 50, 1)]); // nothing alone
+    assert!(s.send(on_site("bob", 1))[0], "the lock must survive every bad attempt");
+
+    // One site payment never counts for two NFTs.
+    for id in [1, 2] {
+        let mut s = Sim::with_nfts(2);
+        for id in [1, 2] {
+            s.list("alice", id, 10_000);
+            s.lock("bob", id, 10_000);
+        }
+        let mut ops = on_site("bob", id);
+        ops.extend(without(on_site("bob", 3 - id), 3));
+        s.send(ops);
+        s.assert_owner("bob", id);
+        s.no("bob", transfer(&[3 - id], "carol"));
+    }
+}
+
+#[test]
 fn one_fee_never_covers_two_nfts() {
     let mut s = Sim::with_nfts(2);
     for id in [1, 2] {
@@ -1237,7 +1322,15 @@ fn small_prices_round_without_losing_or_creating_hive() {
         assert_eq!(n("fee"), price.div_ceil(100));
         assert_eq!(n("royalty"), price * 5 / 100);
         assert_eq!(n("seller_amount") + n("royalty") + n("fee"), price);
-        assert!(s.send(vec![fill("bob", "alice", n("seller_amount"), 1), royalty("bob", "maker", n("royalty"), 1), fee("bob", n("fee"), 1)])[0]);
+        let (site, base) = (n("fee") / 2, vec![fill("bob", "alice", n("seller_amount"), 1), royalty("bob", "maker", n("royalty"), 1)]);
+        let split = |protocol: u128, site: u128| [base.clone(), vec![fee("bob", protocol, 1), partner("bob", "site", site, 1)]].concat();
+        s.no_tx(split(n("fee") - site - 1, site + 1)); // an odd unit belongs to the protocol
+        if site == 0 {
+            s.no_tx([base.clone(), vec![partner("bob", "site", 1, 1)]].concat()); // too small to split
+            assert!(s.send([base, vec![fee("bob", n("fee"), 1)]].concat())[0]);
+        } else {
+            assert!(s.send(split(n("fee") - site, site))[0]);
+        }
     }
 }
 

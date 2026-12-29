@@ -173,7 +173,7 @@ HIVE cannot be escrowed without custody, so a purchase is a lock followed by a p
 - **Lock fee:** at least `max(0.001 HIVE, ceil(price * 10 / 10_000))`, on top of the price. It is never refunded.
 - **Requirements:** the listing is open with `expiry_block >= block_num + 30`; no active lock; the memo's price, kind and `rent_blocks` equal the listing's; the buyer is neither the owner nor `@hive-swap-fees`, and its name is one that ops accept (§2).
 - **The lock** lasts until `expires_block = block_num + 60` and stores everything the payment needs, so later changes to the issuer cannot affect it:
-  - `fee = ceil(price * 100 / 10_000)` (`1%`) to `@hive-swap-fees`.
+  - `fee = ceil(price * 100 / 10_000)` (`1%`), to `@hive-swap-fees` or split with a partner (§5.4).
   - `royalty = floor(price * royalty_bps / 10_000)` to the issuer. It is `0` if the issuer is the buyer, the seller or `@null`.
   - `seller_amount = price - fee - royalty` to the seller.
 
@@ -185,14 +185,16 @@ The buyer sends these in **one Hive transaction**, all in HIVE. Hive applies all
 | --- | --- | --- |
 | `hivedex:nft_fill:<SYMBOL>:<id>` | seller | `>= seller_amount` |
 | `hivedex:nft_royalty:<SYMBOL>:<id>` | royalty recipient | `>= royalty` (omit when `0`) |
-| `hivedex:nft_fee:<SYMBOL>:<id>` | `@hive-swap-fees` | `>= fee` |
+| `hivedex:nft_fee:<SYMBOL>:<id>` | `@hive-swap-fees` | `>= fee`, or `>= fee - floor(fee / 2)` with a partner |
+| `hivedex:nft_partner:<SYMBOL>:<id>` | partner (optional) | `>= floor(fee / 2)` |
 
-- **Settlement** happens at the `nft_fill` transfer. It requires a lock held by the sender, and one single matching transfer from the same sender in the same transaction for the fee and, if due, the royalty. Their order in the transaction does not matter. Amounts are never added together across transfers, and overpayment stays with the recipient. One transaction can settle the same NFT only once. An `nft_royalty` or `nft_fee` transfer does nothing alone.
+- **Settlement** happens at the `nft_fill` transfer. It requires a lock held by the sender, and one single matching transfer from the same sender in the same transaction for the fee, the partner if there is one, and the royalty if due. Their order in the transaction does not matter. Amounts are never added together across transfers, and overpayment stays with the recipient. One transaction can settle the same NFT only once. An `nft_royalty`, `nft_fee` or `nft_partner` transfer does nothing alone.
+- **Partner:** the site where the sale is made may take `floor(fee / 2)`; `@hive-swap-fees` always gets the rest. The total stays `1%`. The partner can be any account except the buyer. A partner transfer that is too small, or a `fee` too small to split (`floor(fee / 2) = 0`), counts as no partner, and the whole fee is due to `@hive-swap-fees`.
 - **Sale:** the buyer becomes the owner, and the listing and lock are deleted.
 - **Rental:** `rental = {renter: buyer, until_block: block_num + rent_blocks}`, and the listing and lock are deleted. The owner does not change.
 - **Late payment:** after `expires_block`, the payment still settles if this buyer's lock is still on the NFT and the listing is still open. Another buyer's lock, or any owner op, will have replaced or deleted it.
 - **A payment that does not settle cannot be reversed by the protocol**, because it already went to the seller on Hive. It is recorded as a local `fill.unmatched` event (§3.3). Clients must read the lock from a verified node before paying, stop well before `expires_block`, and never send the lock and the payment together: if another buyer's lock lands first, the payment is lost.
-- **Example:** price `10.000`, royalty `5%`. Lock fee `0.010`; then `9.400` to the seller, `0.500` to the creator and `0.100` in fees. The buyer pays `10.010 HIVE` in total.
+- **Example:** price `10.000`, royalty `5%`. Lock fee `0.010`; then `9.400` to the seller, `0.500` to the creator and `0.100` in fees (with a partner: `0.050` to the partner, `0.050` to `@hive-swap-fees`). The buyer pays `10.010 HIVE` in total.
 
 ### 5.5 Rentals
 
@@ -244,7 +246,7 @@ Events are hashed into `state_root`. Each has `symbol`, plus:
 | `nft.listed` | owner | `ids`, `price_hive`, `expiry_block`, `rent_blocks` |
 | `nft.unlisted` | owner | `ids` |
 | `nft.locked` | buyer | `id`, `seller`, `price_hive`, `seller_amount`, `royalty`, `royalty_to`, `fee`, `rent_blocks`, `expires_block`. `royalty_to` is `null` when `royalty` is `0` |
-| `nft.sold` | buyer | `id`, `seller`, `price_hive`, `royalty`, `royalty_to`, `fee` |
+| `nft.sold` | buyer | `id`, `seller`, `price_hive`, `royalty`, `royalty_to`, `fee` (all of it), `partner_fee`, `partner_fee_to` |
 | `nft.rented` | buyer | as `nft.sold`, plus `until_block` |
 | `nft.pack_opened` | owner | `pack_id`, `pack_type`, `items` (`[type, id]`), one event per pack |
 

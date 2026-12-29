@@ -121,7 +121,7 @@ const transfer = (from, to, amount, memo) => ['transfer', { from, to, amount, me
 const list = (seller, ids, priceRaw, rentBlocks) =>
   sdk.buildNftList({ seller, ...K, ids, priceRaw, expiryBlock: hive.head + 5_000, ...(rentBlocks ? { rentBlocks } : {}) });
 const lock = (buyer, id, priceRaw, rentBlocks) => sdk.buildNftLock({ buyer, ...K, id, priceRaw, ...(rentBlocks ? { rentBlocks } : {}) });
-const payFor = async (buyer, id) => sdk.buildNftPayment({ buyer, item: await item(id) });
+const payFor = async (buyer, id, feeTo) => sdk.buildNftPayment({ buyer, feeTo, item: await item(id) });
 
 // ---- Report -----------------------------------------------------------------------------------
 
@@ -278,6 +278,9 @@ try {
     const [[first], [second]] = await block([lock('bob', 3, '10000')], [lock('carol', 3, '10000')]);
     assert.deepEqual([first.ok, second.ok], [true, false]);
     await assert.rejects(payFor('carol', 3), /not locked by the buyer/);
+    const [toSeller, half, site, toCreator] = await payFor('bob', 3, 'shop');
+    await refused(/fee missing/, toSeller, half, toCreator);
+    await refused(/fee missing/, toSeller, site, toCreator);
     const [seller, fee, royalty] = await payFor('bob', 3);
     await refused(/royalty missing/, seller, fee);
     await refused(/fee missing/, seller, royalty);
@@ -294,7 +297,11 @@ try {
     await refused(/./, ...stale);
     const missed = await lastEvent('fill.unmatched');
     assert.deepEqual([missed.from, missed.to, missed.amount, missed.id], ['carol', 'alice', '9400', 4]);
-    await accepted(...(await payFor('bob', 4)));
+    // Also covers a sale on another site: that site gets half of the fee, and the buyer pays the same.
+    const sale = await payFor('bob', 4, 'shop');
+    assert.deepEqual(await moved(() => accepted(...sale)), { bob: -10_000, alice: 9_400, artist: 500, shop: 50, [FEES]: 50 });
+    const sold = await lastEvent('nft.sold');
+    assert.deepEqual([sold.fee, sold.partner_fee, sold.partner_fee_to], ['100', '50', 'shop']);
   });
 
   await step('One transaction buys several packs, with no royalty when the creator is the seller', async () => {

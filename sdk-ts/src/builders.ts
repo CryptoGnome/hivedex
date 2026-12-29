@@ -1028,20 +1028,26 @@ export function buildNftLock(params: { buyer: string; symbol: string; id: number
  * Step 2 of buying or renting: the transfers to seller, protocol and creator. **Sign all of them in one
  * Hive transaction.** `item` must come from a trusted node just before signing. HIVE already sent cannot
  * be returned by the protocol, so stop if few blocks are left before `item.lock.expires_block`.
+ * `feeTo` is the account of the site where the sale is made. It gets half of the 1% fee; the buyer pays the same.
  */
 export function buildNftPayment(params: {
   buyer: string;
+  feeTo?: string;
   item: Pick<NftItem, 'symbol' | 'id' | 'owner' | 'lock'>;
 }): HiveTransferTuple[] {
   const buyer = assertValidHiveAccount(params.buyer);
   const { lock, owner } = params.item;
   if (!lock || lock.buyer !== buyer) throw new Error('this NFT is not locked by the buyer');
   if (owner === buyer) throw new Error('buyer already owns this NFT');
+  const feeTo = params.feeTo ? assertValidHiveAccount(params.feeTo) : undefined;
   const target = `${assertValidSymbol(params.item.symbol)}:${assertInt(params.item.id, 'id', 1)}`;
+  const fee = parseU128(lock.fee, 'fee');
+  const half = feeTo && ![buyer, HIVEDEX_CLAIM_FEE_ACCOUNT].includes(feeTo) ? fee / BigInt(2) : BigInt(0);
   const transfers = [
     makeHiveTransfer(buyer, owner, lock.seller_amount, `hivedex:nft_fill:${target}`),
-    makeHiveTransfer(buyer, HIVEDEX_CLAIM_FEE_ACCOUNT, lock.fee, `hivedex:nft_fee:${target}`),
+    makeHiveTransfer(buyer, HIVEDEX_CLAIM_FEE_ACCOUNT, fee - half, `hivedex:nft_fee:${target}`),
   ];
+  if (feeTo && half > BigInt(0)) transfers.push(makeHiveTransfer(buyer, feeTo, half, `hivedex:nft_partner:${target}`));
   if (parseU128(lock.royalty, 'royalty') > BigInt(0)) {
     if (!lock.royalty_to) throw new Error('the lock has a royalty but nobody to pay it to');
     transfers.push(makeHiveTransfer(buyer, lock.royalty_to, lock.royalty, `hivedex:nft_royalty:${target}`));

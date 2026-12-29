@@ -81,6 +81,7 @@ export function goldenOps() {
     editors: ['knight.bot'],
   });
   const [nftFill, nftFee, nftRoyalty] = buildNftPayment({ buyer: 'bob', item: LOCKED_NFT });
+  const [, nftFeeHalf, nftPartner] = buildNftPayment({ buyer: 'bob', item: LOCKED_NFT, feeTo: 'peakd' });
   const nft = { symbol: 'KNIGHT' };
   return {
     nft_reserve: nftReserve,
@@ -112,6 +113,8 @@ export function goldenOps() {
     nft_lock_rent: buildNftLock({ buyer: 'bob', ...nft, id: 7, priceRaw: '10000', rentBlocks: 28800 }),
     nft_fill: nftFill,
     nft_fee: nftFee,
+    nft_fee_half: nftFeeHalf,
+    nft_partner: nftPartner,
     nft_royalty: nftRoyalty,
     token_reserve: tokenReserve,
     token_create: tokenCreate,

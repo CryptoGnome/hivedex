@@ -114,6 +114,8 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
             L1MemoAction::NftLock { symbol: sym("KNIGHT"), id: 7, price: 10_000, rent_blocks: Some(28_800) }),
         ("nft_fill", "bob", "alice", 9_400, L1MemoAction::NftPay { part: NftPayPart::Seller, symbol: sym("KNIGHT"), id: 7 }),
         ("nft_fee", "bob", CLAIM_FEE_ACCOUNT, 100, L1MemoAction::NftPay { part: NftPayPart::Fee, symbol: sym("KNIGHT"), id: 7 }),
+        ("nft_fee_half", "bob", CLAIM_FEE_ACCOUNT, 50, L1MemoAction::NftPay { part: NftPayPart::Fee, symbol: sym("KNIGHT"), id: 7 }),
+        ("nft_partner", "bob", "peakd", 50, L1MemoAction::NftPay { part: NftPayPart::Partner, symbol: sym("KNIGHT"), id: 7 }),
         ("nft_royalty", "bob", "maker", 500, L1MemoAction::NftPay { part: NftPayPart::Royalty, symbol: sym("KNIGHT"), id: 7 }),
     ];
     for (name, from, to, raw, action) in nft_transfers {

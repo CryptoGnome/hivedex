@@ -604,7 +604,11 @@ pub(crate) fn execute_fill(
         return Err(rejected("a transaction can pay for the same NFT only once"));
     }
     let paid = |part, to: &str, amount| payments(part).any(|(_, t)| t.to == to && t.amount_raw >= amount);
-    if !paid(NftPayPart::Fee, CLAIM_FEE_ACCOUNT, lock.fee) {
+    // Half of the fee may go to the site where the sale is made. An odd unit belongs to the protocol.
+    let half = lock.fee / 2;
+    let partner = payments(NftPayPart::Partner).map(|(_, t)| t).find(|t| half > 0 && t.amount_raw >= half && t.to != tr.from);
+    let partner_fee = if partner.is_some() { half } else { 0 };
+    if !paid(NftPayPart::Fee, CLAIM_FEE_ACCOUNT, lock.fee - partner_fee) {
         return Err(rejected("protocol fee missing from the transaction"));
     }
     if lock.royalty_to.as_deref().is_some_and(|to| !paid(NftPayPart::Royalty, to, lock.royalty)) {
@@ -618,6 +622,8 @@ pub(crate) fn execute_fill(
         "royalty": lock.royalty.to_string(),
         "royalty_to": lock.royalty_to,
         "fee": lock.fee.to_string(),
+        "partner_fee": partner_fee.to_string(),
+        "partner_fee_to": partner.map(|t| &t.to),
     });
     let (kind, sale_price) = if let Some(blocks) = listing.rent_blocks {
         let until_block = block_num.saturating_add(blocks);

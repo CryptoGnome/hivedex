@@ -240,6 +240,24 @@
       "memo": "hivedex:nft_fee:KNIGHT:7"
     }
   ],
+  "nft_fee_half": [
+    "transfer",
+    {
+      "from": "bob",
+      "to": "hive-swap-fees",
+      "amount": "0.050 HIVE",
+      "memo": "hivedex:nft_fee:KNIGHT:7"
+    }
+  ],
+  "nft_partner": [
+    "transfer",
+    {
+      "from": "bob",
+      "to": "peakd",
+      "amount": "0.050 HIVE",
+      "memo": "hivedex:nft_partner:KNIGHT:7"
+    }
+  ],
   "nft_royalty": [
     "transfer",
     {

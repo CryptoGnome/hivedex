@@ -510,6 +510,8 @@ pub enum NftPayPart {
     Seller,
     Royalty,
     Fee,
+    /// Half of the fee, for the site where the sale is made.
+    Partner,
 }
 
 /// Deterministic memo actions triggered by native Hive L1 `HIVE` transfer ops.
@@ -623,10 +625,11 @@ pub fn parse_l1_memo(memo: &str) -> Option<L1MemoAction> {
             price: price.parse().ok()?,
             rent_blocks: Some(blocks.parse().ok()?),
         }),
-        [part @ ("nft_fill" | "nft_royalty" | "nft_fee"), sym, id] => Some(L1MemoAction::NftPay {
+        [part @ ("nft_fill" | "nft_royalty" | "nft_fee" | "nft_partner"), sym, id] => Some(L1MemoAction::NftPay {
             part: match *part {
                 "nft_fill" => NftPayPart::Seller,
                 "nft_royalty" => NftPayPart::Royalty,
+                "nft_partner" => NftPayPart::Partner,
                 _ => NftPayPart::Fee,
             },
             symbol: Symbol::parse(sym).ok()?,
@@ -648,7 +651,7 @@ pub fn parse_l1_memo_canonical(memo: &str) -> Option<L1MemoAction> {
         ["fill" | "fill_intent", _] => &[1],
         ["nft_rent", ..] => &[2, 3, 4],
         ["nft_claim", ..] => &[2, 3],
-        ["nft_fill" | "nft_royalty" | "nft_fee", ..] => &[2],
+        ["nft_fill" | "nft_royalty" | "nft_fee" | "nft_partner", ..] => &[2],
         _ => &[],
     };
     numeric
