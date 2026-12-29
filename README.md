@@ -22,7 +22,7 @@
 - **100% Zero Custody:** No wrapped HIVE, no central vaults, no admin keys — every trade settles directly in native Hive L1 `HIVE`.
 - **Single Lightweight Binary (`hivedexd`):** ~15 MiB runtime RAM, embedded `redb`, deterministic Blake3 `state_root` every block, HTTP + WebSocket (`/v1/ws`) RPC.
 - **HP Delegation Fair Launches & Staking:** Zero-custody Hive Power delegation emissions (`Flat` / `Decay` / `Halving`), immutable unstake cooldowns, and O(1) staker reward pools.
-- **NFT Collections (from block `113,150,000`):** On-chain royalties, rentals, packs with public odds, and stats that games can update. Buyers pay sellers directly in native `HIVE` ([SPEC.md](SPEC.md) §5).
+- **NFT Collections (from block `113,150,000`):** On-chain royalties, rentals, free lending, packs with public odds, and stats that games can update. Buyers pay sellers directly in native `HIVE` ([SPEC.md](SPEC.md) §5).
 - **Self-Hosted Rust Market Maker (`hivedex-mm`):** 10-level geometric ladders, Avellaneda-Stoikov skew, 1-click solver fills, and TWAP buyback worker.
 
 ## Quickstart

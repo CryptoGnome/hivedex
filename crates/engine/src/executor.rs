@@ -2282,7 +2282,7 @@ impl Engine {
                                                 block_accounts.insert(i.to.as_str().to_string());
                                             }
                                         }
-                                        ProtocolOp::NftTransfer { to, .. } => {
+                                        ProtocolOp::NftTransfer { to, .. } | ProtocolOp::NftDelegate { to, .. } => {
                                             block_accounts.insert(to.as_str().to_string());
                                         }
                                         _ => {}
@@ -4810,6 +4810,8 @@ fn execute_protocol_op(
         | ProtocolOp::NftBurn { .. }
         | ProtocolOp::NftList { .. }
         | ProtocolOp::NftUnlist { .. }
+        | ProtocolOp::NftDelegate { .. }
+        | ProtocolOp::NftUndelegate { .. }
         | ProtocolOp::NftSetPack { .. }
         | ProtocolOp::NftOpen { .. } => {
             let (changes, events) = nft::execute(w, block_num, block_id, sender, parsed.posting, &parsed.op)?;
@@ -6463,6 +6465,8 @@ fn op_kind_name(op: &ProtocolOp) -> &'static str {
         ProtocolOp::NftBurn { .. } => "nft.burn",
         ProtocolOp::NftList { .. } => "nft.list",
         ProtocolOp::NftUnlist { .. } => "nft.unlist",
+        ProtocolOp::NftDelegate { .. } => "nft.delegate",
+        ProtocolOp::NftUndelegate { .. } => "nft.undelegate",
         ProtocolOp::NftSetPack { .. } => "nft.set_pack",
         ProtocolOp::NftOpen { .. } => "nft.open",
     }

@@ -250,6 +250,12 @@ fn list(ids: &[u64], price: u128, expiry: u64) -> Value {
 fn rent_out(ids: &[u64], price: u128, expiry: u64, blocks: u64) -> Value {
     with(list(ids, price, expiry), json!({"rent_blocks": blocks}))
 }
+fn lend(ids: &[u64], to: &str) -> Value {
+    json!({"op": "nft.delegate", "symbol": "KNIGHT", "ids": ids, "to": to})
+}
+fn take_back(ids: &[u64]) -> Value {
+    json!({"op": "nft.undelegate", "symbol": "KNIGHT", "ids": ids})
+}
 fn unlist(ids: &[u64]) -> Value {
     json!({"op": "nft.unlist", "symbol": "KNIGHT", "ids": ids})
 }
@@ -325,7 +331,7 @@ fn nothing_nft_has_any_effect_before_activation() {
         collection("KNIGHT", json!({})), add_types(json!([{"name": "A", "image": IMG}])), mint1("alice", 1),
         props(1, "x"), transfer(&[1], "bob"), burn(&[1]), list(&[1], 1_000, 112_901_000), unlist(&[1]), open(&[1]),
         set_pack(1, 1, json!([[2, 1]])), issuer("bob"), close(), minters(json!([])),
-        editors(json!([])),
+        editors(json!([])), lend(&[1], "bob"), take_back(&[1]),
     ] {
         s.no_tx(vec![posting("maker", body.clone())]);
         s.no("maker", body);
@@ -639,10 +645,12 @@ fn the_running_total_always_matches_the_stored_records() {
     let packs = s.mint("alice", 80, 5); // ids 101..=105
     s.ok("maker", mint(vec![json!({"to": "alice", "type": 2, "id": 6_400}), json!({"to": "alice", "type": 2, "id": MAX_CHOSEN_ID})]));
     s.skip(1_001 - (s.next - NFT_BLOCK));
-    // After a first checkpoint: edit, burn, open, sell.
+    // After a first checkpoint: edit, burn, open, lend, sell.
     s.ok("maker", props(6_400, "new"));
     s.ok("alice", burn(&(64..=100).collect::<Vec<_>>()));
     s.ok("alice", open(&packs));
+    s.ok("alice", lend(&[2, 3], "bob"));
+    s.ok("alice", take_back(&[3]));
     s.list("alice", 1, 10_000);
     s.lock("bob", 1, 10_000);
     assert!(s.send(vec![fill("bob", "alice", 9_900, 1), fee("bob", 100, 1)])[0]);
@@ -892,7 +900,7 @@ fn an_editor_can_do_nothing_but_change_stats() {
         s.no_tx(vec![posting("bot", body)]);
     }
     // Its own NFTs still need its Active key.
-    for body in [transfer(&[bot], "bob"), burn(&[bot]), list(&[bot], 1_000, exp)] {
+    for body in [transfer(&[bot], "bob"), burn(&[bot]), list(&[bot], 1_000, exp), lend(&[bot], "bob")] {
         s.no_tx(vec![posting("bot", body)]);
     }
     // Being a minter as well does not let the Posting key mint.
@@ -1268,7 +1276,8 @@ fn nothing_about_an_nft_changes_while_a_buyer_holds_it() {
     s.list("alice", 1, 10_000);
     s.lock("bob", 1, 10_000);
     let exp = s.next + 500;
-    for body in [transfer(&[1], "carol"), burn(&[1]), unlist(&[1]), list(&[1], 20_000, exp), transfer(&[2, 1], "carol")] {
+    for body in [transfer(&[1], "carol"), burn(&[1]), unlist(&[1]), list(&[1], 20_000, exp), transfer(&[2, 1], "carol"),
+        lend(&[1], "carol"), take_back(&[1])] {
         s.no("alice", body);
     }
     s.no("game", props(1, "ruined"));
@@ -1424,6 +1433,115 @@ fn a_sale_listing_never_settles_as_a_rental() {
     let exp = s.next + 1_000;
     let done = s.send(vec![op("alice", rent_out(&[1], 10_000, exp, DAY)), claim("bob", 1, 10_000)]);
     assert_eq!(done, vec![true, false]);
+}
+
+// ---- Lending ----------------------------------------------------------------------------------
+//
+// Ways it could go wrong, written down before the code:
+//  - two people can use one NFT: the owner moves, sells, burns or lends it again while it is lent out
+//  - one card serves many accounts on the same day, because taking it back works at once
+//  - the borrower sells, moves, burns, lends on or keeps it, or a stranger takes it back
+//  - the owner of a rented NFT ends the rental that somebody paid for
+//  - a buyer pays for an NFT that turns out to be lent out
+//  - it never comes back, comes back a block early or late, or asking again moves the day it comes back
+//  - one bad entry leaves half of the list lent
+
+#[test]
+fn a_lent_nft_has_one_user_and_comes_back_a_day_after_the_owner_asks() {
+    let mut s = Sim::with_nfts(2);
+    s.ok("alice", lend(&[1, 2], "bob"));
+    assert_eq!(s.last("nft.delegated"), json!({"symbol": "KNIGHT", "to": "bob", "ids": [1, 2]}));
+    s.skip(200);
+    let nobody_can_touch = |s: &mut Sim, ids: &[u64]| {
+        let exp = s.next + 1_000;
+        for who in ["alice", "bob", "mallory", "maker"] {
+            for body in [transfer(ids, "carol"), burn(ids), list(ids, 10_000, exp), rent_out(ids, 10_000, exp, DAY), unlist(ids),
+                lend(ids, "carol"), lend(ids, "bob"), open(ids)] {
+                s.no(who, body);
+            }
+        }
+    };
+    nobody_can_touch(&mut s, &[1]);
+    for who in ["bob", "mallory", "maker", "game"] {
+        s.no(who, take_back(&[1]));
+    }
+    s.ok("game", props(1, "xp=10"));
+
+    let asked = s.next;
+    s.ok("alice", take_back(&[1]));
+    assert_eq!(s.last("nft.undelegated"), json!({"symbol": "KNIGHT", "ids": [1], "until_block": asked + DAY}));
+    s.no("alice", take_back(&[1]));
+    nobody_can_touch(&mut s, &[1]);
+    s.skip(asked + DAY - s.next - 1);
+    s.no("alice", transfer(&[1], "carol")); // the last block of the day
+    s.ok("alice", lend(&[1], "carol")); // block_num == until_block
+    nobody_can_touch(&mut s, &[1]);
+    nobody_can_touch(&mut s, &[2]); // nobody asked for this one, so it is still lent out
+    s.ok("alice", take_back(&[2]));
+}
+
+#[test]
+fn a_paid_rental_cannot_be_taken_back() {
+    let mut s = Sim::with_nfts(2);
+    s.no("alice", take_back(&[1])); // not lent out at all
+    let exp = s.next + 1_000;
+    s.ok("alice", rent_out(&[1], 10_000, exp, 2 * DAY));
+    s.ok_tx(vec![rent("bob", 1, 10_000, 2 * DAY)]);
+    assert!(s.send(full("bob", 1))[0]);
+    s.ok("alice", lend(&[2], "bob"));
+    for who in ["alice", "bob"] {
+        s.no(who, take_back(&[1]));
+        s.no(who, take_back(&[2, 1]));
+    }
+    s.no("alice", lend(&[1], "carol"));
+}
+
+#[test]
+fn what_cannot_be_lent_is_refused_and_one_bad_entry_refuses_all() {
+    let mut s = pack_sim(5);
+    let ids = s.mint("alice", 1, 51);
+    let (pack, bobs) = (s.mint("alice", 3, 1)[0], s.mint("bob", 1, 1)[0]);
+    let (free, listed, for_rent, reserved) = (ids[0], ids[1], ids[2], ids[3]);
+    let exp = s.next + 1_000;
+    s.ok("alice", list(&[listed, reserved], 10_000, exp));
+    s.ok("alice", rent_out(&[for_rent], 10_000, exp, DAY));
+    s.lock("carol", reserved, 10_000);
+    for bad in [listed, for_rent, reserved, pack, bobs, 9_999] {
+        s.no("alice", lend(&[bad], "carol"));
+        s.no("alice", lend(&[free, bad], "carol"));
+        s.no("alice", take_back(&[bad]));
+    }
+    for to in ["alice", "null", "Not An Account", ""] {
+        s.no("alice", lend(&[free], to));
+    }
+    s.no("alice", lend(&[], "bob"));
+    s.no("alice", lend(&[free, free], "bob"));
+    s.no("alice", lend(&ids, "bob")); // 51
+    s.no("alice", with(lend(&[free], "bob"), json!({"until_block": exp}))); // no such option, so never silently ignored
+    s.no_tx(vec![posting("alice", lend(&[free], "bob"))]);
+    s.ok("alice", unlist(&[listed, for_rent]));
+    s.skip(CLAIM_WINDOW_BLOCKS + 1);
+    s.ok("alice", unlist(&[reserved]));
+    s.ok("alice", lend(&ids[..50], "bob"));
+    s.no("alice", take_back(&[free, ids[50]])); // the second one was never lent
+    s.no("alice", take_back(&[]));
+    s.no("alice", take_back(&[free, free]));
+    s.no_tx(vec![posting("alice", take_back(&[free]))]);
+    s.ok("alice", take_back(&ids[..50]));
+}
+
+/// A buyer whose reservation ran out can still pay while the offer stands. Lending ends that chance.
+#[test]
+fn an_old_payment_never_takes_a_lent_nft() {
+    let mut s = Sim::with_nfts(1);
+    let exp = s.next + 100;
+    s.ok("alice", list(&[1], 10_000, exp));
+    s.lock("bob", 1, 10_000);
+    s.skip(100);
+    s.ok("alice", lend(&[1], "carol"));
+    let done = s.send(full("bob", 1));
+    assert!(done.iter().all(|d| !*d), "{done:?}");
+    s.ok("alice", take_back(&[1]));
 }
 
 // ---- Packs ------------------------------------------------------------------------------------

@@ -576,7 +576,7 @@ impl NftRecord {
     }
 
     pub fn active_rental(&self, block_num: u64) -> Option<&NftRental> {
-        self.rental.as_ref().filter(|r| block_num < r.until_block)
+        self.rental.as_ref().filter(|r| r.until_block.is_none_or(|until| block_num < until))
     }
 }
 
@@ -608,8 +608,10 @@ pub struct NftLock {
     pub fee: u128,
 }
 
+/// Who may use an NFT instead of its owner: an account that rented it, or that the owner lent it to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NftRental {
     pub renter: String,
-    pub until_block: u64,
+    /// `None` while the NFT is lent out and its owner has not asked for it back.
+    pub until_block: Option<u64>,
 }

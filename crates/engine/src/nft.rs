@@ -72,8 +72,11 @@ fn read_owned(
     if nft.active_lock(block_num).is_some() {
         return Err(rejected("a buyer is paying for this NFT"));
     }
-    if nft.active_rental(block_num).is_some() {
-        return Err(rejected("NFT is rented out"));
+    if let Some(rental) = nft.active_rental(block_num) {
+        return Err(match rental.until_block {
+            Some(until) => rejected(&format!("NFT is rented or lent out until block {until}")),
+            None => rejected("NFT is lent out"),
+        });
     }
     Ok(NftRecord { lock: None, rental: None, ..nft })
 }
@@ -398,6 +401,38 @@ pub(crate) fn execute(
             (symbol, ("nft.unlisted", serde_json::json!({ "ids": ids })))
         }
 
+        ProtocolOp::NftDelegate { symbol, ids, to } => {
+            if to.as_str() == NULL_ACCOUNT || to.as_str() == sender {
+                return Err(rejected("cannot lend to yourself or @null"));
+            }
+            for id in ids {
+                let nft = read_free(w, block_num, symbol.as_str(), *id, sender)?;
+                if read_type(w, symbol.as_str(), nft.type_id)?.pack.is_some() {
+                    return Err(rejected("a pack cannot be lent out"));
+                }
+                let rental = Some(NftRental { renter: to.as_str().to_string(), until_block: None });
+                m.nfts.insert(*id, Some(NftRecord { rental, ..nft }));
+            }
+            (symbol, ("nft.delegated", serde_json::json!({ "to": to, "ids": ids })))
+        }
+
+        ProtocolOp::NftUndelegate { symbol, ids } => {
+            let until_block = block_num.saturating_add(NFT_UNDELEGATE_BLOCKS);
+            for id in ids {
+                let mut nft = read_nft(w, symbol.as_str(), *id)?;
+                if nft.owner != sender {
+                    return Err(rejected("only the owner can do this"));
+                }
+                // A rental that was paid for always has an end.
+                match &mut nft.rental {
+                    Some(rental) if rental.until_block.is_none() => rental.until_block = Some(until_block),
+                    _ => return Err(rejected("NFT is not lent out, or already on its way back")),
+                }
+                m.nfts.insert(*id, Some(nft));
+            }
+            (symbol, ("nft.undelegated", serde_json::json!({ "ids": ids, "until_block": until_block })))
+        }
+
         ProtocolOp::NftSetPack { symbol, type_id, items, table } => {
             let col = Target::read(w, symbol, sender)?.issuer_only()?;
             require_open_mint(&col)?;
@@ -628,7 +663,7 @@ pub(crate) fn execute_fill(
     let (kind, sale_price) = if let Some(blocks) = listing.rent_blocks {
         let until_block = block_num.saturating_add(blocks);
         details["until_block"] = serde_json::json!(until_block);
-        nft.rental = Some(NftRental { renter: lock.buyer, until_block });
+        nft.rental = Some(NftRental { renter: lock.buyer, until_block: Some(until_block) });
         ("nft.rented", None)
     } else {
         nft.owner = lock.buyer;

@@ -343,6 +343,12 @@ pub enum ProtocolOp {
         #[serde(default)]
         rent_blocks: Option<u64>,
     },
+    /// Lend NFTs for free to `to`, until the owner asks for them back.
+    #[serde(rename = "nft.delegate")]
+    NftDelegate { symbol: Symbol, ids: Vec<u64>, to: AccountName },
+    /// Ask for lent NFTs back. They are free again `NFT_UNDELEGATE_BLOCKS` later.
+    #[serde(rename = "nft.undelegate")]
+    NftUndelegate { symbol: Symbol, ids: Vec<u64> },
     #[serde(rename = "nft.unlist")]
     NftUnlist { symbol: Symbol, ids: Vec<u64> },
     /// Turn a type into a pack of `items` NFTs drawn from `table` (`[type, weight]`).

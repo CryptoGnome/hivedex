@@ -995,6 +995,18 @@ export function buildNftUnlist(params: { seller: string; symbol: string; ids: re
   return makeNftOp(params.seller, 'nft.unlist', params.symbol, { ids: assertNftIds(params.ids) });
 }
 
+/** Lend up to 50 NFTs to `to` for free. They can use them in games; nobody can sell, send, burn or lend them meanwhile. */
+export function buildNftDelegate(params: { owner: string; symbol: string; ids: readonly number[]; to: string }): HiveCustomJsonTuple {
+  const to = assertValidHiveAccount(params.to);
+  if (to === 'null' || to === assertValidHiveAccount(params.owner)) throw new Error('to cannot be @null or the owner');
+  return makeNftOp(params.owner, 'nft.delegate', params.symbol, { ids: assertNftIds(params.ids), to });
+}
+
+/** Ask for lent NFTs back. They come back `HIVEDEX_NFT_UNDELEGATE_BLOCKS` (1 day) later. Not for rentals: those end by themselves. */
+export function buildNftUndelegate(params: { owner: string; symbol: string; ids: readonly number[] }): HiveCustomJsonTuple {
+  return makeNftOp(params.owner, 'nft.undelegate', params.symbol, { ids: assertNftIds(params.ids) });
+}
+
 /** Open up to 10 packs of the same type. The packs are burned and their contents go to the sender. */
 export function buildNftOpen(params: { sender: string; symbol: string; ids: readonly number[] }): HiveCustomJsonTuple {
   return makeNftOp(params.sender, 'nft.open', params.symbol, { ids: assertNftIds(params.ids, HIVEDEX_MAX_NFT_PACKS_PER_OP) });

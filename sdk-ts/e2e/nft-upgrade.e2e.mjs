@@ -386,6 +386,35 @@ try {
     assert.equal((await collection()).metadata.name, 'Knights II');
   });
 
+  // Ways this can go wrong through the SDK and the API: a game that looks up who uses an NFT, or what a player
+  // borrowed, does not see it; it comes back too early or not at all; or a node that was off meanwhile disagrees.
+  await step('An owner lends NFTs for free, a game sees who uses them, and they come back a day after asking', async () => {
+    const DAY = 28_800;
+    await accepted(sdk.buildNftMint({ sender: 'shop', ...K, items: Array(2).fill({ to: 'alice', type: 3 }) }));
+    const [a, b] = (await lastEvent('nft.minted')).items.map(([, , id]) => id);
+    const borrowed = async (who) => (await node.client.getAccountNfts(who, { role: 'renter' })).items.map((i) => i.id);
+    const lend = (ids, to) => sdk.buildNftDelegate({ owner: 'alice', ...K, ids, to });
+    const takeBack = (ids, owner = 'alice') => sdk.buildNftUndelegate({ owner, ...K, ids });
+    assert.deepEqual(await moved(() => accepted(lend([a, b], 'bob'))), {}, 'free');
+    assert.deepEqual([(await item(a)).owner, (await item(a)).rental], ['alice', { renter: 'bob', until_block: null }]);
+    assert.deepEqual(await borrowed('bob'), [a, b]);
+    assert.deepEqual((await node.get('/v1/events?to=bob&kind=nft.delegated')).events.map((e) => e.details.ids), [[a, b]]);
+    await refused(/lent/, sdk.buildNftTransfer({ sender: 'alice', ...K, ids: [a], to: 'carol' }));
+    await refused(/lent/, list('alice', [a], '1000'));
+    await refused(/owner/, sdk.buildNftTransfer({ sender: 'bob', ...K, ids: [a], to: 'carol' }));
+    await refused(/owner/, takeBack([a], 'bob'));
+
+    await accepted(takeBack([a]));
+    const until = hive.head + DAY;
+    assert.deepEqual((await item(a)).rental, { renter: 'bob', until_block: until });
+    await refused(/already/, takeBack([a]));
+    hive.mine(until - 2 - hive.head);
+    await refused(/until/, lend([a], 'carol'));
+    assert.deepEqual(await borrowed('bob'), [b], 'over in the next block; the other one stays');
+    await accepted(lend([a], 'carol'));
+    assert.deepEqual([await borrowed('carol'), await borrowed('bob')], [[a], [b]]);
+  });
+
   // ---- Ending a collection ----------------------------------------------------------------------
   await step('Closing the mint is final, but packs already sold still open', async () => {
     await accepted(sdk.buildNftCloseMint({ issuer: 'artist', ...K }));
@@ -450,6 +479,7 @@ try {
   const pages = [
     '/v1/tokens', '/v1/nft/collections', '/v1/nft/collections/KNIGHT', '/v1/nft/collections/KNIGHT/types', '/v1/events?limit=100',
     '/v1/nft/collections/KNIGHT/items?limit=200', '/v1/nft/collections/KNIGHT/items?listed=sale',
+    '/v1/nft/accounts/bob?role=renter', '/v1/nft/accounts/carol?role=renter',
     ...['alice', 'bob', 'carol', 'artist'].flatMap((a) => [`/v1/nft/accounts/${a}`, `/v1/balances/${a}`]),
   ];
   const everything = async (n) => {

@@ -193,6 +193,28 @@
       "json": "{\"op\":\"nft.unlist\",\"symbol\":\"KNIGHT\",\"ids\":[7]}"
     }
   ],
+  "nft_delegate": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.delegate\",\"symbol\":\"KNIGHT\",\"ids\":[7,8],\"to\":\"bob\"}"
+    }
+  ],
+  "nft_undelegate": [
+    "custom_json",
+    {
+      "id": "hivedex",
+      "required_auths": [
+        "alice"
+      ],
+      "required_posting_auths": [],
+      "json": "{\"op\":\"nft.undelegate\",\"symbol\":\"KNIGHT\",\"ids\":[7]}"
+    }
+  ],
   "nft_open": [
     "custom_json",
     {

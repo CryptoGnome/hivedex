@@ -191,6 +191,7 @@ export const HIVEDEX_MAX_CHOSEN_NFT_ID = 2 ** 52;
 export const HIVEDEX_MAX_NFT_PRICE_RAW = '1000000000000'; // 1,000,000,000.000 HIVE
 export const HIVEDEX_MIN_NFT_RENT_BLOCKS = 28_800; // 1 day
 export const HIVEDEX_MAX_NFT_RENT_BLOCKS = 2_592_000; // 90 days
+export const HIVEDEX_NFT_UNDELEGATE_BLOCKS = 28_800; // a lent NFT comes back 1 day after its owner asks
 export const HIVEDEX_MAX_NFT_PROPS_BYTES = 512;
 export const HIVEDEX_MAX_NFT_RARITY_BYTES = 32;
 export const HIVEDEX_MAX_NFT_STAT_NAME_BYTES = 32;
@@ -277,7 +278,8 @@ export interface NftItem {
   /** For rent if `rent_blocks` is set, otherwise for sale. */
   listing: { price_hive: string; expiry_block: number; listed_block: number; rent_blocks?: number } | null;
   lock: NftLock | null;
-  rental: { renter: string; until_block: number } | null;
+  /** Who may use it instead of the owner: a renter, or a borrower. `until_block` is null while it is lent out with no end set. */
+  rental: { renter: string; until_block: number | null } | null;
 }
 
 export interface NftPageInfo {

@@ -188,6 +188,8 @@ impl ProtocolOp {
                 | Self::NftBurn { .. }
                 | Self::NftList { .. }
                 | Self::NftUnlist { .. }
+                | Self::NftDelegate { .. }
+                | Self::NftUndelegate { .. }
                 | Self::NftSetPack { .. }
                 | Self::NftOpen { .. }
         )
@@ -250,7 +252,9 @@ impl ProtocolOp {
                 }
                 Ok(())
             }
-            Self::NftUnlist { ids, .. } => validate_ids(ids.iter().copied(), MAX_NFTS_PER_OP),
+            Self::NftUnlist { ids, .. } | Self::NftDelegate { ids, .. } | Self::NftUndelegate { ids, .. } => {
+                validate_ids(ids.iter().copied(), MAX_NFTS_PER_OP)
+            }
             Self::NftSetPack { items, table, .. } => {
                 validate_ids(table.iter().map(|(t, _)| *t), MAX_NFT_PACK_TABLE)?;
                 if !(1..=MAX_NFT_PACK_ITEMS).contains(items)

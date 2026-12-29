@@ -333,6 +333,8 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
             ProtocolOp::NftList { symbol: sym("KNIGHT"), ids: vec![7], price_hive: 10_000, expiry_block: 200_001_000, rent_blocks: Some(28_800) },
         ),
         ("nft_unlist", "alice", ProtocolOp::NftUnlist { symbol: sym("KNIGHT"), ids: vec![7] }),
+        ("nft_delegate", "alice", ProtocolOp::NftDelegate { symbol: sym("KNIGHT"), ids: vec![7, 8], to: acct("bob") }),
+        ("nft_undelegate", "alice", ProtocolOp::NftUndelegate { symbol: sym("KNIGHT"), ids: vec![7] }),
         ("nft_open", "alice", ProtocolOp::NftOpen { symbol: sym("KNIGHT"), ids: vec![9, 10] }),
     ];
     for (name, sender, expected) in cases {

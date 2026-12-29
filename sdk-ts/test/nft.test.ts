@@ -101,6 +101,10 @@ test('mints, transfers and listings', () => {
     'rent under a day': list({ rentBlocks: 28_799 }), 'rent over 90 days': list({ rentBlocks: 2_592_001 }),
     'same id twice': list({ ids: [1, 1] }), '51 ids': list({ ids: Array.from({ length: 51 }, (_, i) => i + 1) }), 'no ids': list({ ids: [] }),
     'to self': move({ to: 'alice' }), 'to null': move({ to: 'null' }), 'long memo': move({ memo: 'm'.repeat(257) }),
+    'lend to yourself': () => sdk.buildNftDelegate({ owner: 'alice', ...nft, ids: [1], to: 'alice' }),
+    'lend to null': () => sdk.buildNftDelegate({ owner: 'alice', ...nft, ids: [1], to: 'null' }),
+    'lend 51': () => sdk.buildNftDelegate({ owner: 'alice', ...nft, ids: Array.from({ length: 51 }, (_, i) => i + 1), to: 'bob' }),
+    'take back nothing': () => sdk.buildNftUndelegate({ owner: 'alice', ...nft, ids: [] }),
     '11 packs': () => sdk.buildNftOpen({ sender: 'alice', ...nft, ids: Array.from({ length: 11 }, (_, i) => i + 1) }),
   });
 });
@@ -163,7 +167,7 @@ test('client reads pages with the right addresses', async () => {
 test('NFT limits match crates/protocol/src/constants.rs', () => {
   const rust = readFileSync(new URL('../../crates/protocol/src/constants.rs', import.meta.url), 'utf8');
   const names = Object.keys(sdk).filter((n) => /NFT|IPFS/.test(n) && n.startsWith('HIVEDEX_'));
-  assert.equal(names.length, 20);
+  assert.equal(names.length, 21);
   for (const name of names) {
     const found = rust.match(new RegExp(`pub const ${name.slice(8)}: \\w+ = ([^;]+);`));
     assert.ok(found, `${name} is not a protocol constant`);

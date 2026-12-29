@@ -123,7 +123,7 @@ Active from block `113,150,000` (`NFT_ACTIVATION_BLOCK`), called `NFT_BLOCK` bel
 - **Capacity** is how many NFTs may exist **at the same time**, not how many can ever be minted. An NFT uses `1` unit. A pack uses as many units as it has `items`, from mint until it is opened, so opening can never fail for lack of room. Burning frees units. `used <= capacity` always holds.
 - **Edition size** (`max_supply` of a type) is how many copies can **ever** be minted. Burning does not free it.
 - **Ids** are integers, unique within a collection and strictly increasing, so a burned id never returns. A mint may choose an id up to `2^52`; otherwise the id is `last_id + 1`. Automatic ids may pass `2^52`, so no chosen id can block later mints or pack openings.
-- **Expiry is evaluated when a record is used**, with no hooks or prune queues. A listing is open while `block_num < listing.expiry_block`, a lock is active while `block_num <= lock.expires_block`, and a rental is active while `block_num < rental.until_block`. An expired one counts as absent, except for late payment (§5.4).
+- **Expiry is evaluated when a record is used**, with no hooks or prune queues. A listing is open while `block_num < listing.expiry_block`, a lock is active while `block_num <= lock.expires_block`, and a rental is active while `block_num < rental.until_block`, or without end while that is `null` (§5.5). An expired one counts as absent, except for late payment (§5.4).
 - **Text:** `name` is `1..=64` bytes, `rarity` `0..=32`, `props` `0..=512`, all under the same character rules as a token `name` (§2). `props` is free text to the protocol; §5.10 is an optional standard for stats.
 - **IPFS addresses:** `image` (required) and `metadata_uri` (optional) are at most `128` bytes: `ipfs://`, then a CID, then an optional path. The CID is `Qm` plus 44 base58btc characters, or `b` plus `58..=100` characters from `a-z2-7`. A path has non-empty segments of `A-Z a-z 0-9 . _ ~ -`, none of them `.` or `..`. Any other scheme, including `https://`, is rejected. Nodes never fetch the address, so they do not know whether the file exists.
 
@@ -137,7 +137,7 @@ Every op needs exactly 1 Active authority, except that an editor may sign `nft.s
 | `nft.add_types` | Issuer | `symbol`, `types`: `1..=20` of `{name, image, rarity?, metadata_uri?, max_supply?}`. At most `min(capacity, 10_000)` types per collection. `max_supply`, if set, is `>= 1`. Rejected once minting is closed. |
 | `nft.set_pack` | Issuer | `symbol`, `type`, `items` (`1..=10`), `table`: `1..=300` of `[type, weight]` (§5.6). |
 | `nft.mint` | Issuer or minter | `symbol`, `items`: `1..=100` of `{to, type, id?, props?}`, processed in order. `to != @null`. Must fit `capacity` and each type's `max_supply`. Rejected for a pack-only type (§5.6) or once minting is closed. |
-| `nft.set_props` | Issuer, minter or editor | `symbol`, `items`: `1..=50` of `{id, props}`. A Posting authority counts only for an editor. Only if `mutable_props`. Rejected if any NFT has an active lock; allowed while listed or rented. |
+| `nft.set_props` | Issuer, minter or editor | `symbol`, `items`: `1..=50` of `{id, props}`. A Posting authority counts only for an editor. Only if `mutable_props`. Rejected if any NFT has an active lock; allowed while listed, rented or lent out. |
 | `nft.set_minters` | Issuer | `symbol`, `minters`: `0..=10` distinct accounts, not `@null`. Replaces the list. |
 | `nft.set_editors` | Issuer | `symbol`, `editors`: `0..=10` distinct accounts, not `@null`. Replaces the list. Editors can use `nft.set_props` and nothing else. |
 | `nft.set_meta` | Issuer | `symbol`, `metadata`. At most once per `100` blocks. |
@@ -147,13 +147,15 @@ Every op needs exactly 1 Active authority, except that an editor may sign `nft.s
 | `nft.burn` | Owner | `symbol`, `ids` (`1..=50`), optional `memo`. |
 | `nft.list` | Owner | `symbol`, `ids` (`1..=50`), `price_hive` (`0.100..=1_000_000_000.000 HIVE`, for each NFT), `expiry_block` (`60..=864_000` blocks ahead), optional `rent_blocks`. Replaces an existing listing. |
 | `nft.unlist` | Owner | `symbol`, `ids` (`1..=50`), all currently holding a listing record. |
+| `nft.delegate` | Owner | `symbol`, `ids` (`1..=50`), `to` (not the sender, not `@null`). Lends NFTs for free (§5.5). Not for packs. |
+| `nft.undelegate` | Owner | `symbol`, `ids` (`1..=50`), all lent out and not asked back yet. They come back `28_800` blocks (1 day) later (§5.5). |
 | `nft.open` | Owner | `symbol`, `ids`: `1..=10` packs of the same type, opened in the order given (§5.6). |
 
 - **Paying for a collection:** both payments are L1 `transfer`s of HIVE to `@hive-swap-fees`, at `50.000 HIVE` for every `10_000` NFTs.
   - **To create it:** `hivedex:reserve:<SYMBOL>`, under the rules of §3.1 apart from the recipient. A symbol reserved this way cannot be used by `token.create`, and one paid to `@hive-swap.com` cannot be used by `nft.create_collection`.
   - **To add room later:** `hivedex:nft_expand:<SYMBOL>`, from the issuer, at any time until minting is closed. `capacity` grows by `10_000 * floor(paid_hive / 50.000 HIVE)`, but never past `1_000_000`. Anything paid beyond that, or for part of a block of `10_000`, is not refunded. Editions (`max_supply`) do not change.
 - **Collection metadata** uses the token metadata rules (§2) with three changes: `name` is required, and `icon_url` and `metadata_uri` must be empty or an IPFS address as in §5.1.
-- **What blocks an owner's op:** `transfer`, `burn` and `open` are rejected while the NFT has an open listing, an active lock or an active rental. `list` and `unlist` are rejected during an active lock or rental. Any successful owner op also deletes that NFT's old lock.
+- **What blocks an owner's op:** `transfer`, `burn`, `open` and `delegate` are rejected while the NFT has an open listing, an active lock or an active rental. `list` and `unlist` are rejected during an active lock or rental. A lent NFT counts as rented. Any successful owner op also deletes that NFT's old lock.
 - **Memos** follow the existing L2 memo rules (§2).
 
 ```json
@@ -196,11 +198,18 @@ The buyer sends these in **one Hive transaction**, all in HIVE. Hive applies all
 - **A payment that does not settle cannot be reversed by the protocol**, because it already went to the seller on Hive. It is recorded as a local `fill.unmatched` event (§3.3). Clients must read the lock from a verified node before paying, stop well before `expires_block`, and never send the lock and the payment together: if another buyer's lock lands first, the payment is lost.
 - **Example:** price `10.000`, royalty `5%`. Lock fee `0.010`; then `9.400` to the seller, `0.500` to the creator and `0.100` in fees (with a partner: `0.050` to the partner, `0.050` to `@hive-swap-fees`). The buyer pays `10.010 HIVE` in total.
 
-### 5.5 Rentals
+### 5.5 Rentals & Lending
 
-- `rent_blocks` is `28_800..=2_592_000` (1 to 90 days). Packs cannot be rented out.
-- A rental ends by itself at `until_block`. Neither side can end it early. A renter cannot transfer, list, burn or open the NFT.
-- The protocol only records who the renter is. Each game decides what a renter may do, by reading `rental` from a node.
+`rental` says who may use an NFT instead of its owner: `renter`, until `until_block`. It has two sources, and a game treats both the same.
+
+- **Rented** through the marketplace (§5.3, §5.4), for a price and a fixed time.
+  - `rent_blocks` is `28_800..=2_592_000` (1 to 90 days).
+  - It ends by itself at `until_block`. Neither side can end it early.
+- **Lent** by the owner with `nft.delegate`, for free, to an account of their choice: `rental = {renter: to, until_block: null}`.
+  - It has no end until the owner sends `nft.undelegate`, which sets `until_block = block_num + 28_800` (1 day). Only the owner can, once, and never for a rental that was paid for.
+  - That day gives the borrower notice, and keeps one copy from serving many accounts within a day.
+- The renter or borrower cannot transfer, list, burn, open or lend the NFT, and the owner cannot either until it is over. Packs cannot be rented out or lent.
+- The protocol only records who that is. Each game decides what a renter may do, by reading `rental` from a node.
 
 ### 5.6 Packs
 
@@ -248,11 +257,13 @@ Events are hashed into `state_root`. Each has `symbol`, plus:
 | `nft.locked` | buyer | `id`, `seller`, `price_hive`, `seller_amount`, `royalty`, `royalty_to`, `fee`, `rent_blocks`, `expires_block`. `royalty_to` is `null` when `royalty` is `0` |
 | `nft.sold` | buyer | `id`, `seller`, `price_hive`, `royalty`, `royalty_to`, `fee` (all of it), `partner_fee`, `partner_fee_to` |
 | `nft.rented` | buyer | as `nft.sold`, plus `until_block` |
+| `nft.delegated` | owner | `to`, `ids` |
+| `nft.undelegated` | owner | `ids`, `until_block` |
 | `nft.pack_opened` | owner | `pack_id`, `pack_type`, `items` (`[type, id]`), one event per pack |
 
 ### 5.9 Known Limits
 
-- **Free transfers avoid fees.** Two people can agree a sale off the market and use `nft.transfer`. Royalties apply to marketplace sales only.
+- **Free transfers avoid fees.** Two people can agree a sale off the market and use `nft.transfer`, or a rental and use `nft.delegate`. Neither protects the one who pays: a lender can ask for the NFT back at any time. Royalties apply to marketplace sales only.
 - **Locks can be used to annoy.** Someone can pay the lock fee repeatedly to keep an NFT reserved, as with orders today. A player can also use a second account to lock their own listed NFT and delay a game's `nft.set_props`. Games that can lower an item's value should ignore listed items.
 - **Combining and levelling rely on the game.** The player burns first, then the game's minter account mints or edits. The protocol does not force the second step.
 - **Minters are trusted.** A minter account can mint up to capacity and, with `mutable_props`, change any NFT's `props`. It cannot move, sell or burn anyone's NFTs.
@@ -294,7 +305,7 @@ Read-only and not part of consensus. Every answer has `ok`; lists also have `nex
 | `GET /v1/nft/collections/{symbol}/search` | `items` with their `rank`, and the `total` of matches, for marketplace pages (below). `limit <= 200` |
 | `GET /v1/nft/collections/{symbol}/traits` | What can be filtered: `rarities` and `traits` with counts, and `total`, `owners`, `for_sale`, `for_rent`. At most `200` rarities, and `50` traits with `2,000` values together, the most common first |
 | `GET /v1/nft/collections/{symbol}/items/{id}` | One `item` |
-| `GET /v1/nft/accounts/{account}` | `items` for `role=owner` (default), `renter` or `buyer` (locks still to be paid). Optional `symbol`. `limit <= 200` |
+| `GET /v1/nft/accounts/{account}` | `items` for `role=owner` (default), `renter` (rented or borrowed) or `buyer` (locks still to be paid). Optional `symbol`. `limit <= 200` |
 
 - An item includes its type's `name`, `image`, `rarity` and `metadata_uri`, its `props`, and `attributes`: its stats (§5.10) as `[{"trait_type", "value"}]`, or `null` if `props` is plain text.
 - **`search` filters**, all optional and combined: `listed`, `type`, `rarities` (JSON list of up to 50), `q` (part of the type's name, or an NFT's number), `min_price` and `max_price` (raw HIVE), and `traits`, a JSON list such as `[{"name":"class","any":["Mage","Rogue"]},{"name":"level","min":10}]`.
