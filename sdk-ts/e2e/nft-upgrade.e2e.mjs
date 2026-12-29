@@ -316,13 +316,13 @@ try {
   });
 
   /** The published formula (SPEC.md section 5.6), worked out here without the node's code. */
-  function expectedContents(packId, blockNum, types) {
+  function expectedContents(packId, blockNum, types, symbol = 'KNIGHT', packType = 4) {
     const u64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(n)); return b; };
     const framed = (parts) => Buffer.concat(parts.flatMap((p) => [u64(p.length), p]));
-    const pack = types.find((t) => t.type === 4).pack;
+    const pack = types.find((t) => t.type === packType).pack;
     return Array.from({ length: pack.items }, (_, i) => {
       const live = pack.table.filter(([t]) => { const ty = types.find((x) => x.type === t); return ty.max_supply === null || ty.minted < ty.max_supply; });
-      const digest = blake3(framed([Buffer.from('hivedex:nft-pack:v1'), Buffer.from(hive.blocks.get(blockNum).block_id, 'hex'), Buffer.from('KNIGHT'), u64(packId), u64(i)]));
+      const digest = blake3(framed([Buffer.from('hivedex:nft-pack:v1'), Buffer.from(hive.blocks.get(blockNum).block_id, 'hex'), Buffer.from(symbol), u64(packId), u64(i)]));
       let n = BigInt(`0x${digest.toString('hex')}`) % BigInt(live.reduce((s, [, w]) => s + w, 0));
       const [type] = live.find(([, w]) => (n -= BigInt(w)) < 0n);
       types.find((t) => t.type === type).minted++;
@@ -407,6 +407,41 @@ try {
     await accepted(hand('studio', 'null'));
     await refused(/issuer/, hand('studio', 'mallory'));
     assert.deepEqual(await sale('carol', 'bob', 2), { bob: -10_010, carol: 9_900, [FEES]: 110 });
+  });
+
+  // ---- A big pack -------------------------------------------------------------------------------
+  // Ways this can go wrong: the op outgrows Hive's 8,192 bytes, a node refuses the 300th item or takes a 301st,
+  // items past the 100th (the limit in v0.10.1) never come out or come out with other odds than published, or a
+  // node that ran v0.10.1 past the switch-on keeps different state after upgrading (the last step).
+  await step('A pack can hold 300 different items, and not one more', async () => {
+    const C = { symbol: 'CARDS' };
+    const [PACK, MAX] = [302, 300];
+    await accepted(...sdk.buildNftReserveAndCreate({ issuer: 'artist', ...C, capacity: 10_000, royaltyBps: 0, mutableProps: false, metadata: { name: 'Cards' } }));
+    const cards = Array.from({ length: PACK }, (_, i) => ({ name: `Card ${i + 1}`, image: IMAGE }));
+    for (let i = 0; i < PACK; i += 20) await accepted(sdk.buildNftAddTypes({ issuer: 'artist', ...C, types: cards.slice(i, i + 20) }));
+    const table = Array.from({ length: MAX }, (_, i) => [i + 1, i < 100 ? 1 : 1_000_000 - i]);
+    const setPack = sdk.buildNftSetPack({ issuer: 'artist', ...C, type: PACK, items: 10, table });
+    const tooMany = structuredClone(setPack);
+    tooMany[1].json = JSON.stringify({ ...JSON.parse(setPack[1].json), table: [...table, [MAX + 1, 1]] });
+    assert.deepEqual(await block([tooMany]), [[]], 'ignored like any other malformed op');
+    await accepted(setPack);
+    await accepted(sdk.buildNftMint({ sender: 'artist', ...C, items: Array(10).fill({ to: 'bob', type: PACK }) }));
+
+    const types = [];
+    for (let cursor; ;) {
+      const page = await node.client.getNftTypes('CARDS', { limit: 200, cursor });
+      types.push(...page.types);
+      if (!(cursor = page.next_cursor)) break;
+    }
+    assert.deepEqual(types[PACK - 1].pack, { items: 10, table });
+    const ids = Array.from({ length: 10 }, (_, i) => i + 1);
+    await accepted(sdk.buildNftOpen({ sender: 'bob', ...C, ids }));
+    const { events } = await node.get('/v1/events?kind=nft.pack_opened&limit=10');
+    const got = events.map((e) => e.details).sort((a, b) => a.pack_id - b.pack_id).map((d) => d.items.map(([type]) => type));
+    assert.deepEqual(got, ids.map((id) => expectedContents(id, hive.head, types, 'CARDS', PACK)));
+    const past = got.flat().filter((t) => t > 100);
+    assert(Math.max(...past) > 250, 'items near the end of the list come out');
+    return `${setPack[1].json.length} bytes; ${past.length} of 100 cards were items past the 100th, up to number ${Math.max(...past)}`;
   });
 
   // ---- Other nodes ------------------------------------------------------------------------------

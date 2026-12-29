@@ -1553,7 +1553,7 @@ fn only_the_owner_opens_a_free_pack_once() {
     s.no("alice", transfer(&p[1..2], "bob"));
 }
 
-/// Every kind of pack has its own table of up to 100 types to read, so one op opens one kind only.
+/// Every kind of pack has its own table of up to 300 types to read, so one op opens one kind only.
 #[test]
 fn packs_opened_together_are_all_of_one_kind() {
     let mut s = pack_sim(5);

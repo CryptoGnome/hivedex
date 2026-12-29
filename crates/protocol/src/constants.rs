@@ -84,7 +84,9 @@ pub const CONSENSUS_ACTIVATIONS: &[(&str, u64)] = &[
     ("STATE_PRUNE", STATE_PRUNE_ACTIVATION_BLOCK),
     ("SECURITY_V5", SECURITY_V5_ACTIVATION_BLOCK),
     ("STAKED_ORDER_LIMITS", STAKED_ORDER_LIMITS_ACTIVATION_BLOCK),
-    ("NFT", NFT_ACTIVATION_BLOCK),
+    // Was `NFT` in v0.10.1, whose NFT rules differ. The new name makes a node that ran v0.10.1 past this
+    // height replay when it upgrades.
+    ("NFT_2", NFT_ACTIVATION_BLOCK),
 ];
 
 /// Canonical mainnet `(block_num, state_root_hex)` checkpoints verified across independent nodes.
@@ -291,7 +293,7 @@ pub const MAX_NFT_RENT_BLOCKS: u64 = 2_592_000;
 
 /// Items in one pack, entries in its table, weight of one entry, and packs per `nft.open` op.
 pub const MAX_NFT_PACK_ITEMS: u64 = 10;
-pub const MAX_NFT_PACK_TABLE: usize = 100;
+pub const MAX_NFT_PACK_TABLE: usize = 300;
 pub const MAX_NFT_PACK_WEIGHT: u64 = 1_000_000;
 pub const MAX_NFT_PACKS_PER_OP: usize = 10;
 

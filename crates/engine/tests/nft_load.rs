@@ -101,7 +101,7 @@ fn a_million_nfts() {
         }
     }
 
-    // The worst pack: 10 items from a 100-type table. 20 ops x 10 packs in one block.
+    // The worst pack: 10 items from the longest table. 20 ops x 10 packs in one block.
     let packs = 2_000u64;
     apply(vec![HiveOperation::Transfer(L1TransferOp {
         from: "maker".into(), to: CLAIM_FEE_ACCOUNT.into(), amount_raw: 500_000, asset: L1Asset::Hive,
@@ -109,13 +109,14 @@ fn a_million_nfts() {
     })]);
     apply(vec![op(json!({"op": "nft.create_collection", "symbol": "PACKS", "capacity": 100_000, "royalty_bps": 0,
         "mutable_props": false, "metadata": {"name": "Packs"}}))]);
-    apply((0..6).map(|_| op(json!({"op": "nft.add_types", "symbol": "PACKS",
+    let pack = MAX_NFT_PACK_TABLE as u64 + 1;
+    apply((0..pack.div_ceil(20)).map(|_| op(json!({"op": "nft.add_types", "symbol": "PACKS",
         "types": vec![json!({"name": "Load test item", "image": img}); 20]}))).collect());
-    let table: Vec<_> = (1..=100u64).map(|t| (t, 1_000)).collect();
-    let (_, s) = apply(vec![op(json!({"op": "nft.set_pack", "symbol": "PACKS", "type": 101, "items": 10, "table": table}))]);
+    let table: Vec<_> = (1..pack).map(|t| (t, 1_000)).collect();
+    let (_, s) = apply(vec![op(json!({"op": "nft.set_pack", "symbol": "PACKS", "type": pack, "items": 10, "table": table}))]);
     assert_eq!(s.ops_applied, 1);
     let (_, s) = apply((0..packs / 100).map(|_| op(json!({"op": "nft.mint", "symbol": "PACKS",
-        "items": vec![json!({"to": "maker", "type": 101}); 100]}))).collect());
+        "items": vec![json!({"to": "maker", "type": pack}); 100]}))).collect());
     assert_eq!(s.ops_applied, packs / 100);
     let mut open_ms: Vec<_> = (0..packs / 200).map(|k| {
         let (t, s) = apply((0..20).map(|i| op(json!({"op": "nft.open", "symbol": "PACKS",

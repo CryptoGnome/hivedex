@@ -135,7 +135,7 @@ Every op needs exactly 1 Active authority, except that an editor may sign `nft.s
 | --- | --- | --- |
 | `nft.create_collection` | Reserver | `symbol`, `capacity`, `royalty_bps` (`0..=1_000`), `mutable_props`, `metadata`, optional `minters` and `editors`. Consumes the sender's active reservation, paid to `@hive-swap-fees`. `1 <= capacity <= min(1_000_000, 10_000 * floor(paid_hive / 50.000 HIVE))`. The symbol must not be a token or a collection. |
 | `nft.add_types` | Issuer | `symbol`, `types`: `1..=20` of `{name, image, rarity?, metadata_uri?, max_supply?}`. At most `min(capacity, 10_000)` types per collection. `max_supply`, if set, is `>= 1`. Rejected once minting is closed. |
-| `nft.set_pack` | Issuer | `symbol`, `type`, `items` (`1..=10`), `table`: `1..=100` of `[type, weight]` (§5.6). |
+| `nft.set_pack` | Issuer | `symbol`, `type`, `items` (`1..=10`), `table`: `1..=300` of `[type, weight]` (§5.6). |
 | `nft.mint` | Issuer or minter | `symbol`, `items`: `1..=100` of `{to, type, id?, props?}`, processed in order. `to != @null`. Must fit `capacity` and each type's `max_supply`. Rejected for a pack-only type (§5.6) or once minting is closed. |
 | `nft.set_props` | Issuer, minter or editor | `symbol`, `items`: `1..=50` of `{id, props}`. A Posting authority counts only for an editor. Only if `mutable_props`. Rejected if any NFT has an active lock; allowed while listed or rented. |
 | `nft.set_minters` | Issuer | `symbol`, `minters`: `0..=10` distinct accounts, not `@null`. Replaces the list. |

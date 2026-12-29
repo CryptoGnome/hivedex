@@ -426,7 +426,7 @@ pub(crate) fn execute(
         ProtocolOp::NftOpen { symbol, ids } => {
             let mut col = Target::read(w, symbol, sender)?.col;
             let block_id = hex::decode(block_id).map_err(|_| rejected("block id is not hex"))?;
-            // Everything that can be refused comes before reading the table, which can hold 100 types.
+            // Everything that can be refused comes before reading the table, which can hold 300 types.
             let mut pack_type = None;
             for pack_id in ids {
                 let nft = read_free(w, block_num, symbol.as_str(), *pack_id, sender)?;
