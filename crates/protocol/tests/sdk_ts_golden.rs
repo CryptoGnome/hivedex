@@ -280,7 +280,7 @@ fn sdk_ts_golden_ops_parse_with_intended_meaning() {
                 symbol: sym("KNIGHT"),
                 types: vec![
                     NftTypeDef { name: "Sword".into(), image: NFT_IMAGE.into(), rarity: "Common".into(), metadata_uri: "".into(), max_supply: None },
-                    NftTypeDef { name: "Blade".into(), image: NFT_IMAGE.into(), rarity: "".into(), metadata_uri: NFT_IMAGE.into(), max_supply: Some(100) },
+                    NftTypeDef { name: "Blade".into(), image: "https://api.knights.example.com/art/2?v=1".into(), rarity: "".into(), metadata_uri: NFT_IMAGE.into(), max_supply: Some(100) },
                 ],
             },
         ),

@@ -84,9 +84,9 @@ pub const CONSENSUS_ACTIVATIONS: &[(&str, u64)] = &[
     ("STATE_PRUNE", STATE_PRUNE_ACTIVATION_BLOCK),
     ("SECURITY_V5", SECURITY_V5_ACTIVATION_BLOCK),
     ("STAKED_ORDER_LIMITS", STAKED_ORDER_LIMITS_ACTIVATION_BLOCK),
-    // Was `NFT` in v0.10.1, whose NFT rules differ. The new name makes a node that ran v0.10.1 past this
-    // height replay when it upgrades.
-    ("NFT_2", NFT_ACTIVATION_BLOCK),
+    // Was `NFT` in v0.10.1 and `NFT_2` in v0.11.0, whose NFT rules differ. The new name makes a node that ran
+    // one of them past this height replay when it upgrades.
+    ("NFT_3", NFT_ACTIVATION_BLOCK),
 ];
 
 /// Canonical mainnet `(block_num, state_root_hex)` checkpoints verified across independent nodes.

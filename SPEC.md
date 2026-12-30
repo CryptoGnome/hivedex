@@ -125,7 +125,10 @@ Active from block `113,150,000` (`NFT_ACTIVATION_BLOCK`), called `NFT_BLOCK` bel
 - **Ids** are integers, unique within a collection and strictly increasing, so a burned id never returns. A mint may choose an id up to `2^52`; otherwise the id is `last_id + 1`. Automatic ids may pass `2^52`, so no chosen id can block later mints or pack openings.
 - **Expiry is evaluated when a record is used**, with no hooks or prune queues. A listing is open while `block_num < listing.expiry_block`, a lock is active while `block_num <= lock.expires_block`, and a rental is active while `block_num < rental.until_block`, or without end while that is `null` (§5.5). An expired one counts as absent, except for late payment (§5.4).
 - **Text:** `name` is `1..=64` bytes, `rarity` `0..=32`, `props` `0..=512`, all under the same character rules as a token `name` (§2). `props` is free text to the protocol; §5.10 is an optional standard for stats.
-- **IPFS addresses:** `image` (required) and `metadata_uri` (optional) are at most `128` bytes: `ipfs://`, then a CID, then an optional path. The CID is `Qm` plus 44 base58btc characters, or `b` plus `58..=100` characters from `a-z2-7`. A path has non-empty segments of `A-Z a-z 0-9 . _ ~ -`, none of them `.` or `..`. Any other scheme, including `https://`, is rejected. Nodes never fetch the address, so they do not know whether the file exists.
+- **Artwork addresses:** `image` (required) and `metadata_uri` (optional) are an IPFS or an `https://` address. Nodes never fetch it, so they do not know whether the file exists.
+  - **IPFS**, at most `128` bytes: `ipfs://`, then a CID, then an optional path. The CID is `Qm` plus 44 base58btc characters, or `b` plus `58..=100` characters from `a-z2-7`. A path has non-empty segments of `A-Z a-z 0-9 . _ ~ -`, none of them `.` or `..`. The content of an IPFS address cannot change.
+  - **`https://`**, at most `256` bytes: a host name with at least one `.` and no empty part (`A-Z a-z 0-9 . -`, and `:` for a port), then nothing, or `/`, `?` or `#` and any visible ASCII characters except `" < > \ ^ `` ` `` { | }`. No user name before the host. Whoever runs that server can change or remove the file at any time, so clients should say so next to the NFT.
+  - Any other scheme, including `http://`, is rejected.
 
 ### 5.2 Operations
 
@@ -154,7 +157,7 @@ Every op needs exactly 1 Active authority, except that an editor may sign `nft.s
 - **Paying for a collection:** both payments are L1 `transfer`s of HIVE to `@hive-swap-fees`, at `50.000 HIVE` for every `10_000` NFTs.
   - **To create it:** `hivedex:reserve:<SYMBOL>`, under the rules of §3.1 apart from the recipient. A symbol reserved this way cannot be used by `token.create`, and one paid to `@hive-swap.com` cannot be used by `nft.create_collection`.
   - **To add room later:** `hivedex:nft_expand:<SYMBOL>`, from the issuer, at any time until minting is closed. `capacity` grows by `10_000 * floor(paid_hive / 50.000 HIVE)`, but never past `1_000_000`. Anything paid beyond that, or for part of a block of `10_000`, is not refunded. Editions (`max_supply`) do not change.
-- **Collection metadata** uses the token metadata rules (§2) with three changes: `name` is required, and `icon_url` and `metadata_uri` must be empty or an IPFS address as in §5.1.
+- **Collection metadata** uses the token metadata rules (§2) with three changes: `name` is required, and `icon_url` and `metadata_uri` must be empty or an artwork address as in §5.1.
 - **What blocks an owner's op:** `transfer`, `burn`, `open` and `delegate` are rejected while the NFT has an open listing, an active lock or an active rental. `list` and `unlist` are rejected during an active lock or rental. A lent NFT counts as rented. Any successful owner op also deletes that NFT's old lock.
 - **Memos** follow the existing L2 memo rules (§2).
 
@@ -270,7 +273,7 @@ Events are hashed into `state_root`. Each has `symbol`, plus:
 - **Editors are trusted with stats only.** An editor can change or erase any NFT's `props`, but cannot mint. A game server that only changes stats should use an editor account and its Posting key, so a stolen key cannot mint NFTs or spend funds. Use an account made for this: every app that holds its Posting authority can edit too.
 - **Pack odds are weights, not stock.** An issuer can open its own packs and use up limited types. Another pack with the same limited types uses them up too, also one added later. Clients must show how many copies of each limited type are left.
 - **The witness producing a block can influence packs opened in it.** By changing what its block contains or how it is signed, a witness running modified software can try many block ids and publish the one it prefers. This is hard to prove. Players and issuers cannot do it without that witness. Collections whose packs hold very valuable items should take this into account.
-- **Artwork can disappear.** The chain stores an address, not the file.
+- **Artwork can disappear.** The chain stores an address, not the file, and an item's address can never be edited. A file on IPFS stays the same for as long as somebody keeps it; one at an `https://` address can also be swapped, also by whoever owns that domain later.
 
 ### 5.10 Stats (optional standard)
 
@@ -285,7 +288,7 @@ How to give an NFT stats that every node, site and game reads the same way. **It
 - **Name:** `1..=32` bytes, used once. Prefer lowercase with `_` between words; sites show `crit_chance` as "Crit chance". Suggested common names: `level`, `xp`, `hp`, `attack`, `defense`, `speed`, `class`.
 - **Value:** text, a number between `-(2^53 - 1)` and `2^53 - 1`, or `true`/`false`. No `null`, lists or nested objects. Names and text follow the character rules of §5.1, also when written as JSON escapes.
 - **All or nothing:** if any part breaks these rules, readers treat the whole `props` as plain text and show no stats. The op itself still succeeds, so clients should check before signing.
-- **Fixed traits go in the type's `metadata_uri`**, an IPFS JSON file using the common NFT layout: `{"description": "...", "attributes": [{"trait_type": "class", "value": "Mage"}]}`. These are the same for every copy and never change. If an NFT has a stat with exactly the same name, the NFT's own value is shown instead.
+- **Fixed traits go in the type's `metadata_uri`**, a JSON file using the common NFT layout: `{"description": "...", "attributes": [{"trait_type": "class", "value": "Mage"}]}`. These are the same for every copy, and never change if the file is on IPFS. If an NFT has a stat with exactly the same name, the NFT's own value is shown instead.
 - **For other apps**, a stat converts to that layout as `{"trait_type": name, "value": value}`, in the order written.
 - **Who can change stats:** the issuer, a minter or an editor, only if the collection was created with `mutable_props`. Never the owner, and never while a buyer's lock is active.
 - **To change one stat**, send the whole object again: `nft.set_props` replaces `props`. About a dozen full-size `props` fit in one op.

@@ -91,7 +91,7 @@ export function goldenOps() {
     nft_expand: buildNftExpand({ issuer: 'maker', symbol: 'KNIGHT', capacity: 10_001, add: 20_000 }),
     nft_add_types: buildNftAddTypes({ issuer: 'maker', ...nft, types: [
       { name: 'Sword', image: NFT_IMAGE, rarity: 'Common' },
-      { name: 'Blade', image: NFT_IMAGE, metadata_uri: NFT_IMAGE, max_supply: 100 },
+      { name: 'Blade', image: 'https://api.knights.example.com/art/2?v=1', metadata_uri: NFT_IMAGE, max_supply: 100 },
     ] }),
     nft_set_pack: buildNftSetPack({ issuer: 'maker', ...nft, type: 3, items: 5, table: [[1, 90], [2, 10]] }),
     nft_mint: buildNftMint({ sender: 'knight.game', ...nft, items: [

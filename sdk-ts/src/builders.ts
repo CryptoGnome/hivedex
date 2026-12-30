@@ -727,12 +727,22 @@ export function buildOrderFill(params: {
 const CID_RE = /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,100})$/;
 const IPFS_PATH_SEGMENT_RE = /^[A-Za-z0-9._~-]+$/;
 
-/** Mirrors `validate_ipfs_uri` (crates/protocol/src/nft.rs). */
+const HTTPS_URI_RE = /^https:\/\/[A-Za-z0-9:-]+(\.[A-Za-z0-9:-]+)+([/?#][!#-;=?-[\]_a-z~]*)?$/;
+
+/** `ipfs://`, or `https://` on a server of your choice. Mirrors `validate_art_uri` (crates/protocol/src/nft.rs). */
+export function assertValidArtUri(uri: string, label = 'address'): string {
+  if (!uri.startsWith('https://')) return assertValidIpfsUri(uri, label);
+  if (uri.length > HIVEDEX_MAX_META_URL_BYTES || !HTTPS_URI_RE.test(uri)) {
+    throw new Error(`${label} is not a valid https:// address of at most ${HIVEDEX_MAX_META_URL_BYTES} bytes: "${uri}"`);
+  }
+  return uri;
+}
+
 export function assertValidIpfsUri(uri: string, label = 'address'): string {
   const [cid, ...path] = uri.startsWith('ipfs://') ? uri.slice(7).split('/') : [''];
   const pathOk = path.every((seg) => IPFS_PATH_SEGMENT_RE.test(seg) && seg !== '.' && seg !== '..');
   if (uri.length > HIVEDEX_MAX_IPFS_URI_BYTES || !CID_RE.test(cid) || !pathOk) {
-    throw new Error(`${label} must be an ipfs:// address of at most ${HIVEDEX_MAX_IPFS_URI_BYTES} bytes: "${uri}"`);
+    throw new Error(`${label} must be an https:// address, or an ipfs:// address of at most ${HIVEDEX_MAX_IPFS_URI_BYTES} bytes: "${uri}"`);
   }
   return uri;
 }
@@ -780,8 +790,8 @@ function encodeCollectionMetadata(meta: NftCollectionMetadata): TokenMetadata {
   const full = { name: meta.name, icon_url: meta.icon_url ?? '', website: meta.website ?? '', description: meta.description ?? '', metadata_uri: meta.metadata_uri ?? '' };
   assertValidTokenMetadata(full);
   if (!full.name) throw new Error('metadata.name is required');
-  if (full.icon_url) assertValidIpfsUri(full.icon_url, 'metadata.icon_url');
-  if (full.metadata_uri) assertValidIpfsUri(full.metadata_uri, 'metadata.metadata_uri');
+  if (full.icon_url) assertValidArtUri(full.icon_url, 'metadata.icon_url');
+  if (full.metadata_uri) assertValidArtUri(full.metadata_uri, 'metadata.metadata_uri');
   return full;
 }
 
@@ -880,9 +890,9 @@ export function buildNftAddTypes(params: { issuer: string; symbol: string; types
     if (!t.name) throw new Error('a type needs a name');
     return {
       name: assertNftText(t.name, 'name', HIVEDEX_MAX_META_NAME_BYTES),
-      image: assertValidIpfsUri(t.image, 'image'),
+      image: assertValidArtUri(t.image, 'image'),
       ...(t.rarity ? { rarity: assertNftText(t.rarity, 'rarity', HIVEDEX_MAX_NFT_RARITY_BYTES) } : {}),
-      ...(t.metadata_uri ? { metadata_uri: assertValidIpfsUri(t.metadata_uri, 'metadata_uri') } : {}),
+      ...(t.metadata_uri ? { metadata_uri: assertValidArtUri(t.metadata_uri, 'metadata_uri') } : {}),
       ...(t.max_supply !== undefined ? { max_supply: assertInt(t.max_supply, 'max_supply', 1) } : {}),
     };
   });

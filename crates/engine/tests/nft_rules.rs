@@ -519,8 +519,8 @@ fn bad_collection_settings_are_refused() {
     let eleven: Vec<String> = (0..11).map(|i| format!("game{i}")).collect();
     for bad in [
         json!({"royalty_bps": 1_001}), json!({"metadata": {}}), json!({"metadata": {"name": ""}}),
-        json!({"metadata": {"name": "K", "icon_url": "https://example.com/a.png"}}),
-        json!({"metadata": {"name": "K", "metadata_uri": "https://example.com/a.json"}}),
+        json!({"metadata": {"name": "K", "icon_url": "http://example.com/a.png"}}),
+        json!({"metadata": {"name": "K", "metadata_uri": "https://example.com@evil.com/a.json"}}),
         json!({"minters": eleven}), json!({"minters": ["game", "game"]}), json!({"minters": ["null"]}),
         json!({"editors": eleven}), json!({"editors": ["bot", "bot"]}), json!({"editors": ["null"]}),
     ] {
@@ -556,7 +556,7 @@ fn an_op_with_an_unknown_field_is_refused() {
     s.reserve("maker", "OTHER", 50_000);
     s.no("maker", collection("OTHER", json!({"royaltyBps": 500})));
     s.no("maker", collection("OTHER", json!({"metadata": {"name": "Other", "iconUrl": IMG}})));
-    s.ok("maker", collection("OTHER", json!({"minters": [], "metadata": {"name": "Other", "icon_url": IMG}})));
+    s.ok("maker", collection("OTHER", json!({"minters": [], "metadata": {"name": "Other", "icon_url": "https://example.com/logo.png", "metadata_uri": "https://example.com/other.json"}})));
     // Token ops keep the rule they always had, or old blocks would replay differently.
     s.coin("COIN", json!({}));
     s.ok("maker", token("transfer", "COIN", 1, json!({"to": "alice", "note": "ignored"})));
@@ -688,17 +688,24 @@ fn the_running_total_always_matches_the_stored_records() {
 
 // ---- Types and artwork ------------------------------------------------------------------------
 
+// Links are stored for good, so ways this can go wrong: a creator's own server is refused, a link no browser
+// can open is stored, a link breaks out of the page that shows it (quotes, brackets), one names another server
+// than it opens (`user@host`, look-alike letters), or the rules for ipfs:// get looser by accident.
 #[test]
-fn artwork_must_be_an_ipfs_address() {
+fn artwork_must_be_an_ipfs_or_https_address() {
     let mut s = Sim::new();
     let cid = &IMG[7..];
     for bad in [
-        "", "https://example.com/a.png", "http://example.com", "ipfs://", "ipfs:/x", "IPFS://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWWCcU",
+        "", "http://example.com/a.png", "https://", "https:/example.com/a.png", "HTTPS://example.com/a.png", "//example.com/a.png",
+        "https:///a.png", "https://localhost/a.png", "https://.com/a.png", "https://example./a.png", "https://a..com/a.png", "https://?a.b/c.png",
+        "https://example.com@evil.com/a.png", "https://user:pw@example.com/a.png", "https://ex\u{430}mple.com/a.png",
+        "https://example.com/caf\u{e9}.png", "https://example.com/a b.png", "https://example.com/a.png ", "https://example.com/a\n.png",
+        "https://example.com/\"onerror=\"x", "https://example.com/<b>", "https://example.com/a\\b", "https://example.com/`a`", "https://example.com/{id}",
+        "https://example.com/a\u{200b}.png", &format!("https://example.com/{}", "a".repeat(237)), "ipfs://", "ipfs:/x", "IPFS://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWWCcU",
         "ipfs://notacid", "ipfs://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWWCc0", "javascript:alert(1)", "data:image/png;base64,AA",
         &format!("ipfs://{cid}/"), &format!("ipfs://{cid}/../a.png"), &format!("ipfs://{cid}/./a.png"),
         &format!("ipfs://{cid}//a.png"), &format!("ipfs://{cid}/a b.png"), &format!("ipfs://{cid}/a?x=1"),
         &format!("ipfs://{cid}/%2e%2e"), &format!("ipfs://{cid}/{}", "a".repeat(62)), &format!(" {IMG}"),
-        &format!("https://ipfs.io/ipfs/{cid}"),
     ] {
         s.no("maker", add_types(json!([{"name": "A", "image": bad}])));
         if !bad.is_empty() {
@@ -708,6 +715,9 @@ fn artwork_must_be_an_ipfs_address() {
     for good in [
         IMG.to_string(), "ipfs://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWWCcUj".into(),
         format!("ipfs://{cid}/set-1/a_b~c.png"), format!("ipfs://{cid}/{}", "a".repeat(61)),
+        "https://example.com/a.png".into(), "https://example.com".into(), "https://api.my-game.example.com:8443/v1/art/7?size=big&v=2#top".into(),
+        "https://example.com/caf%C3%A9%20(1),a;b=c!$'*+[2]~_.png".into(), format!("https://ipfs.io/ipfs/{cid}"),
+        format!("https://example.com/{}", "a".repeat(236)),
     ] {
         s.ok("maker", add_types(json!([{"name": "A", "image": good, "metadata_uri": good}])));
     }

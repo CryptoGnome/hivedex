@@ -182,7 +182,7 @@ export const HIVEDEX_NFT_SALE_FEE_BPS = 100; // 1%, part of the price; half may 
 export const HIVEDEX_MAX_NFT_HELPERS = 10; // minters, and as many editors
 export const HIVEDEX_MAX_NFT_TYPES_PER_OP = 20;
 export const HIVEDEX_MAX_NFT_MINTS_PER_OP = 100;
-export const HIVEDEX_MAX_NFTS_PER_OP = 50; // set_props, transfer, burn, list, unlist
+export const HIVEDEX_MAX_NFTS_PER_OP = 50; // set_props, transfer, burn, list, unlist, delegate, undelegate
 export const HIVEDEX_MAX_NFT_PACKS_PER_OP = 10;
 export const HIVEDEX_MAX_NFT_PACK_ITEMS = 10;
 export const HIVEDEX_MAX_NFT_PACK_TABLE = 300;
@@ -197,12 +197,12 @@ export const HIVEDEX_MAX_NFT_RARITY_BYTES = 32;
 export const HIVEDEX_MAX_NFT_STAT_NAME_BYTES = 32;
 export const HIVEDEX_MAX_IPFS_URI_BYTES = 128;
 
-/** Collection metadata: only `name` is required, and the logo and metadata must be on IPFS. */
+/** Collection metadata: only `name` is required. The logo and metadata are `ipfs://` or `https://` addresses. */
 export type NftCollectionMetadata = Pick<TokenMetadata, 'name'> & Partial<TokenMetadata>;
 
 export interface NftTypeInput {
   name: string;
-  /** `ipfs://` address. */
+  /** `ipfs://` address (cannot change), or `https://` on a server of your choice. */
   image: string;
   rarity?: string;
   metadata_uri?: string;

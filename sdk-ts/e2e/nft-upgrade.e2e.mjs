@@ -23,6 +23,7 @@ const FIRST = SWITCH_ON - 60;
 const FEES = 'hive-swap-fees';
 const TOKEN_FEES = 'hive-swap.com';
 const IMAGE = 'ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy';
+const OWN_SERVER = 'https://art.example.com/shield.png?v=2'; // refused by v0.11.0, so a node still on it must replay
 const K = { symbol: 'KNIGHT' };
 
 const OUT = join(import.meta.dirname, 'out');
@@ -220,7 +221,7 @@ try {
       sdk.buildNftAddTypes({ issuer: 'artist', ...K, types: [
         { name: 'Iron Sword', image: IMAGE, rarity: 'Common' },
         { name: 'Dragon Blade', image: IMAGE, rarity: 'Legendary', max_supply: 2 },
-        { name: 'Shield', image: IMAGE, rarity: 'Common' },
+        { name: 'Shield', image: OWN_SERVER, rarity: 'Common' },
         { name: 'Booster', image: IMAGE },
         { name: 'Founder', image: IMAGE, rarity: 'Unique', max_supply: 2 },
       ] }),
@@ -231,6 +232,7 @@ try {
       ['Iron Sword', false, null], ['Dragon Blade', true, 2], ['Shield', false, null], ['Booster', false, null], ['Founder', false, 2],
     ]);
     assert.deepEqual(types[3].pack, { items: 3, table: [[1, 60], [3, 30], [2, 10]] });
+    assert.deepEqual([types[0].image, types[2].image], [IMAGE, OWN_SERVER]);
   });
 
   await step('A minter mints; limits and strangers are refused', async () => {

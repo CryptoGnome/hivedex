@@ -36,7 +36,7 @@
         "maker"
       ],
       "required_posting_auths": [],
-      "json": "{\"op\":\"nft.add_types\",\"symbol\":\"KNIGHT\",\"types\":[{\"name\":\"Sword\",\"image\":\"ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\",\"rarity\":\"Common\"},{\"name\":\"Blade\",\"image\":\"ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\",\"metadata_uri\":\"ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\",\"max_supply\":100}]}"
+      "json": "{\"op\":\"nft.add_types\",\"symbol\":\"KNIGHT\",\"types\":[{\"name\":\"Sword\",\"image\":\"ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\",\"rarity\":\"Common\"},{\"name\":\"Blade\",\"image\":\"https://api.knights.example.com/art/2?v=1\",\"metadata_uri\":\"ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy\",\"max_supply\":100}]}"
     }
   ],
   "nft_set_pack": [

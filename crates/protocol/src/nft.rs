@@ -47,9 +47,27 @@ pub struct NftPropsItem {
     pub props: String,
 }
 
-/// `ipfs://<cid>[/<path>]`. The scheme and CID shape are checked; nodes never fetch the address.
-pub fn validate_ipfs_uri(uri: &str) -> Result<(), ProtocolError> {
-    let err = ProtocolError::InvalidPayload("must be an ipfs:// address of at most 128 bytes");
+/// Where a picture or details file is: `ipfs://`, or `https://` on a server of the creator's choice. Only the
+/// shape is checked; nodes never fetch the address.
+pub fn validate_art_uri(uri: &str) -> Result<(), ProtocolError> {
+    let Some(rest) = uri.strip_prefix("https://") else {
+        return validate_ipfs_uri(uri);
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_ok = host.contains('.')
+        && host.split('.').all(|label| !label.is_empty())
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
+    let chars_ok = rest.bytes().all(|b| b.is_ascii_graphic() && !b"\"<>\\^`{|}".contains(&b));
+    if uri.len() <= MAX_META_URL_BYTES && host_ok && chars_ok {
+        Ok(())
+    } else {
+        Err(ProtocolError::InvalidPayload("not a valid https:// address of at most 256 bytes"))
+    }
+}
+
+/// `ipfs://<cid>[/<path>]`.
+fn validate_ipfs_uri(uri: &str) -> Result<(), ProtocolError> {
+    let err = ProtocolError::InvalidPayload("must be an https:// address, or an ipfs:// address of at most 128 bytes");
     let Some(rest) = uri.strip_prefix("ipfs://").filter(|_| uri.len() <= MAX_IPFS_URI_BYTES) else {
         return Err(err);
     };
@@ -134,7 +152,7 @@ fn validate_metadata(m: &TokenMetadata) -> Result<(), ProtocolError> {
     }
     for uri in [&m.icon_url, &m.metadata_uri] {
         if !uri.is_empty() {
-            validate_ipfs_uri(uri)?;
+            validate_art_uri(uri)?;
         }
     }
     Ok(())
@@ -214,9 +232,9 @@ impl ProtocolOp {
                     }
                     validate_text(&t.name, MAX_META_NAME_BYTES)?;
                     validate_text(&t.rarity, MAX_NFT_RARITY_BYTES)?;
-                    validate_ipfs_uri(&t.image)?;
+                    validate_art_uri(&t.image)?;
                     if !t.metadata_uri.is_empty() {
-                        validate_ipfs_uri(&t.metadata_uri)?;
+                        validate_art_uri(&t.metadata_uri)?;
                     }
                 }
                 Ok(())

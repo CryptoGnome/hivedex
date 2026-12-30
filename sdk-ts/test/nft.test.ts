@@ -41,7 +41,7 @@ test('collection settings', () => {
   bad({
     'royalty over 10%': make({ royaltyBps: 1001 }),
     'no name': make({ metadata: { name: '' } }),
-    'web logo': make({ metadata: { name: 'K', icon_url: 'https://x.com/a.png' } }),
+    'http logo': make({ metadata: { name: 'K', icon_url: 'http://x.com/a.png' } }),
     '@null minter': make({ minters: ['null'] }),
     'repeated minter': make({ minters: ['game', 'game'] }),
     '11 minters': make({ minters: Array.from({ length: 11 }, (_, i) => `game${i}`) }),
@@ -51,10 +51,17 @@ test('collection settings', () => {
   });
 });
 
-test('artwork must be a well-formed IPFS address', () => {
+test('artwork must be a well-formed ipfs:// or https:// address', () => {
   const add = (image: string) => () => sdk.buildNftAddTypes({ issuer: 'maker', ...nft, types: [{ name: 'A', image }] });
-  for (const ok of [NFT_IMAGE, `${NFT_IMAGE}/set-1/a_b~c.png`, `ipfs://Qm${'a'.repeat(44)}`]) assert.doesNotThrow(add(ok), ok);
-  for (const no of ['', 'https://x.com/a.png', 'ipfs://', 'ipfs://abc', `${NFT_IMAGE}/`, `${NFT_IMAGE}/../a`, `${NFT_IMAGE}/a b`,
+  for (const ok of [NFT_IMAGE, `${NFT_IMAGE}/set-1/a_b~c.png`, `ipfs://Qm${'a'.repeat(44)}`,
+    'https://example.com/a.png', 'https://example.com', 'https://api.my-game.example.com:8443/v1/art/7?size=big&v=2#top',
+    "https://example.com/caf%C3%A9%20(1),a;b=c!$'*+[2]~_.png", `https://example.com/${'a'.repeat(236)}`]) assert.doesNotThrow(add(ok), ok);
+  for (const no of ['', 'http://example.com/a.png', 'https://', 'https:/example.com/a.png', 'HTTPS://example.com/a.png', '//example.com/a.png',
+    'https:///a.png', 'https://localhost/a.png', 'https://.com/a.png', 'https://example./a.png', 'https://a..com/a.png', 'https://?a.b/c.png',
+    'https://example.com@evil.com/a.png', 'https://user:pw@example.com/a.png', 'https://ex\u0430mple.com/a.png', 'https://example.com/caf\u00e9.png',
+    'https://example.com/a b.png', 'https://example.com/a.png ', 'https://example.com/a\n.png', 'https://example.com/a.png\n',
+    'https://example.com/"onerror="x', 'https://example.com/<b>', 'https://example.com/a\\b', 'https://example.com/`a`', 'https://example.com/{id}',
+    'https://example.com/a\u200b.png', `https://example.com/${'a'.repeat(237)}`, 'ipfs://', 'ipfs://abc', `${NFT_IMAGE}/`, `${NFT_IMAGE}/../a`, `${NFT_IMAGE}/a b`,
     `${NFT_IMAGE}/${'a'.repeat(62)}`, ` ${NFT_IMAGE}`, `ipfs://Qm${'0'.repeat(44)}`]) {
     assert.throws(add(no), Error, no);
   }

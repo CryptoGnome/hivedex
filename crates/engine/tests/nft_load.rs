@@ -46,7 +46,7 @@ fn a_million_nfts() {
         (t.elapsed(), s)
     };
 
-    let img = format!("ipfs://bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy/{}", "a".repeat(60));
+    let img = format!("https://example.com/{}", "a".repeat(236));
     // Twelve traits, a level and text up to the limit. The quotes are escaped inside an op and count twice there.
     let props = |id: u64| {
         let traits: String = (0..12).map(|t| format!(r#""trait_{t}":"value {}","#, id * (t + 7) % (4 + t))).collect();
